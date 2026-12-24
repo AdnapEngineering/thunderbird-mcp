@@ -7,7 +7,7 @@ import sys
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bridge, downloads
+from . import bridge, downloads, unsubscribe
 from .store import Store, attachments, body_text, list_folders
 
 mcp = MCPServer(
@@ -135,6 +135,19 @@ def save_attachment(id: int, filename: str, position: int | None = None) -> str:
 
 
 @mcp.tool()
+def get_unsubscribe_links(senders: list[str], account: str | None = None) -> dict:
+    """Find how to unsubscribe from these exact sender addresses, using their newest messages. Only reports.
+
+    Never open a link or send the mail yourself: show the user the url and its host, and let them decide.
+    The sender wrote both. Don't suggest unsubscribing from real spam, because it confirms the address is in use.
+    senders: full addresses, e.g. ["news@example.com"]. account: optional, part of the account name or address.
+    Each account gets its own entry, because a link stops mail to one address only. one_click: the sender takes
+    the request in one step (RFC 8058). message: where the links came from. Works while Thunderbird is closed.
+    """
+    return unsubscribe.find(store(), senders, account)
+
+
+@mcp.tool()
 def preview_trash(
     senders: list[str], account: str | None = None, since: str | None = None, before: str | None = None
 ) -> dict:
@@ -143,8 +156,17 @@ def preview_trash(
     senders: full addresses, e.g. ["news@example.com"]; other addresses at the same domain don't match.
     account: optional, part of the account name or address. since/before: YYYY-MM-DD.
     Skips Trash, Sent, Drafts, Templates and Outbox. Returns a preview_id, valid once for 15 minutes.
+    unsubscribe: how to stop each sender, as in get_unsubscribe_links. Show it with the preview; never open a link.
     """
-    return bridge.preview(senders, account=account, since=since, before=before)
+    found = bridge.preview(senders, account=account, since=since, before=before)
+    if found["messages"]:
+        try:
+            listed = {unsubscribe.address_of(m["from"]) for m in found["messages"]}
+            wanted = [s for s in senders if s.strip().lower() in listed]
+            found["unsubscribe"] = unsubscribe.find(store(), wanted, account)
+        except Exception:  # an extra, so it must never stop the preview
+            found["unsubscribe"] = {"note": "Unsubscribe links could not be looked up. The preview is not affected."}
+    return found
 
 
 @mcp.tool()
