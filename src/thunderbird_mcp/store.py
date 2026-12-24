@@ -34,7 +34,8 @@ PROFILE_ROOTS = [
 ]
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "thunderbird-mcp"
 SKIP_SUFFIXES = {".msf", ".dat", ".json", ".html", ".sqlite", ".mozmsgs", ".tmp"}
-SEP = re.compile(rb"(?:\A|\n)From - ")
+SEP = b"From - "  # starts every message in an mbox file, at the beginning of a line
+NEXT_SEP = re.compile(rb"\nFrom - ")
 HEADER_END = re.compile(rb"\r?\n\r?\n")
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
@@ -136,23 +137,48 @@ def _looks_like_mbox(p: Path) -> bool:
 
 # ---------------------------------------------------------------- index
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER);
-CREATE TABLE IF NOT EXISTS msgs(
-  id INTEGER PRIMARY KEY, path TEXT, account TEXT, folder TEXT,
+# Scripts outside this repo read msgs directly, so add columns but don't rename or drop them.
+# AUTOINCREMENT: the id of a deleted message is never given to another one.
+SCHEMA_VERSION = 1
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER)",
+    """CREATE TABLE IF NOT EXISTS msgs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, account TEXT, folder TEXT,
   offset INTEGER, length INTEGER, date_ts INTEGER,
-  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER);
-CREATE INDEX IF NOT EXISTS msgs_path ON msgs(path, offset);
-CREATE INDEX IF NOT EXISTS msgs_date ON msgs(date_ts);
-"""
+  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER)""",
+    "CREATE INDEX IF NOT EXISTS msgs_path ON msgs(path, offset)",
+    "CREATE INDEX IF NOT EXISTS msgs_date ON msgs(date_ts)",
+)
+
+
+def _prepare(db: sqlite3.Connection) -> None:
+    """Create the index, or upgrade one made by an older version. Other sessions may be doing the same."""
+    if db.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        old = version < 1 and db.execute("SELECT 1 FROM sqlite_master WHERE name='msgs'").fetchone()
+        if old:
+            db.execute("ALTER TABLE msgs RENAME TO msgs_v0")
+            db.execute("DROP INDEX IF EXISTS msgs_path")
+            db.execute("DROP INDEX IF EXISTS msgs_date")
+        for statement in SCHEMA:
+            db.execute(statement)
+        if old:
+            db.execute("INSERT INTO msgs SELECT * FROM msgs_v0")
+            db.execute("DROP TABLE msgs_v0")
+            # Older versions lost a message each time a folder grew, so read every folder again.
+            db.execute("DELETE FROM files")
+        db.execute(f"PRAGMA user_version = {max(version, SCHEMA_VERSION)}")
 
 
 class Store:
     def __init__(self, profile: Path | None = None):
         self.profile = profile or find_profile()
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(CACHE_DIR / "index.sqlite", check_same_thread=False)
-        self.db.executescript(SCHEMA)
+        self.db = sqlite3.connect(CACHE_DIR / "index.sqlite", check_same_thread=False, timeout=30)
+        _prepare(self.db)
         self.lock = threading.Lock()
 
     def accounts(self) -> list[Account]:
@@ -190,22 +216,30 @@ class Store:
             # Grew: Thunderbird appended. Re-scan from the last known message start.
             with open(path, "rb") as f:
                 f.seek(row[2])
-                if f.read(7) == b"From - ":
+                if f.read(len(SEP)) == SEP:
                     start = row[2]
-        self.db.execute("DELETE FROM msgs WHERE path=? AND offset>=?", (key, start))
+        # A message keeps its id when its folder is indexed again, matched by its Message-ID header.
+        known: dict[str, list[int]] = {}
+        gone = self.db.execute("DELETE FROM msgs WHERE path=? AND offset>=? RETURNING id, message_id", (key, start))
+        for old_id, mid in sorted(gone.fetchall()):
+            if mid:
+                known.setdefault(mid, []).append(old_id)
         last_start = start
         if st.st_size:
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                starts = [m.start() + (1 if mm[m.start()] == 0x0A else 0) for m in SEP.finditer(mm, start)]
+                # The scan can begin at a message, so look there as well as after each line break.
+                starts = [start] if mm[start : start + len(SEP)] == SEP else []
+                starts += [m.start() + 1 for m in NEXT_SEP.finditer(mm, start)]
                 rows = []
                 for i, s in enumerate(starts):
                     e = starts[i + 1] if i + 1 < len(starts) else len(mm)
                     rows.append(_header_row(mm, s, e, key, acct.key, folder))
                     last_start = s
+                ids = [known[r[9]].pop(0) if r and known.get(r[9]) else None for r in rows]
                 self.db.executemany(
-                    "INSERT INTO msgs(path, account, folder, offset, length, date_ts, sender, recipients,"
-                    " subject, message_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    [r for r in rows if r],
+                    "INSERT INTO msgs(id, path, account, folder, offset, length, date_ts, sender, recipients,"
+                    " subject, message_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [(i, *r) for i, r in zip(ids, rows) if r],
                 )
         self.db.execute(
             "INSERT OR REPLACE INTO files(path, size, mtime, last_start) VALUES (?,?,?,?)",
@@ -289,14 +323,14 @@ class Store:
     def raw(self, msg_id: int) -> tuple[bytes, dict]:
         with self.lock:
             r = self.db.execute(
-                "SELECT path, offset, length, account, folder FROM msgs WHERE id=?", (msg_id,)
+                "SELECT path, offset, length, account, folder, message_id FROM msgs WHERE id=?", (msg_id,)
             ).fetchone()
         if not r:
             raise KeyError(f"No message with id {msg_id}; run a search again (the index may have been rebuilt)")
         with open(r[0], "rb") as f:
             f.seek(r[1])
             data = f.read(r[2])
-        if not data.startswith(b"From - "):
+        if not data.startswith(SEP) or _message_id(data) != r[5]:
             raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again")
         # Drop the mbox "From - " separator line and un-escape >From lines.
         data = data.split(b"\n", 1)[1] if b"\n" in data else b""
@@ -309,6 +343,12 @@ class Store:
 
 
 # ---------------------------------------------------------------- helpers
+
+
+def _message_id(data: bytes) -> str:
+    """The Message-ID header of a message as stored in the file, separator line included."""
+    row = _header_row(data, 0, len(data), "", "", "")
+    return row[9] if row else ""
 
 
 def _header_row(mm, s, e, path, account, folder):
@@ -420,10 +460,15 @@ def body_text(msg: EmailMessage, max_chars: int) -> str:
 
 def attachments(msg: EmailMessage) -> list[dict]:
     out = []
-    for part in msg.iter_attachments():
+    for position, part in enumerate(msg.iter_attachments(), 1):
         payload = part.get_payload(decode=True) or b""
         out.append(
-            {"filename": part.get_filename() or "(unnamed)", "type": part.get_content_type(), "bytes": len(payload)}
+            {
+                "position": position,
+                "filename": part.get_filename() or "(unnamed)",
+                "type": part.get_content_type(),
+                "bytes": len(payload),
+            }
         )
     return out
 
