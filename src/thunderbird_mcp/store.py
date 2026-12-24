@@ -1,0 +1,437 @@
+"""Read-only access to a Thunderbird profile's local mbox mail stores.
+
+Thunderbird keeps an offline copy of each IMAP folder (and every Local Folder) as an
+mbox file in the profile. This module finds the profile, lists accounts and folders,
+and keeps a header index in SQLite (~/.cache/thunderbird-mcp) so searches are fast.
+Nothing in the Thunderbird profile is ever written.
+"""
+
+from __future__ import annotations
+
+import email
+import email.policy
+import html
+import mmap
+import os
+import re
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
+from pathlib import Path
+
+HOME = Path.home()
+PROFILE_ROOTS = [
+    HOME / ".var/app/org.mozilla.thunderbird_esr/.thunderbird",
+    HOME / ".var/app/org.mozilla.Thunderbird/.thunderbird",
+    HOME / ".var/app/net.thunderbird.Thunderbird/.thunderbird",
+    HOME / "snap/thunderbird/common/.thunderbird",
+    HOME / ".thunderbird",
+    HOME / "Library/Thunderbird/Profiles",  # macOS
+]
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "thunderbird-mcp"
+SKIP_SUFFIXES = {".msf", ".dat", ".json", ".html", ".sqlite", ".mozmsgs", ".tmp"}
+SEP = re.compile(rb"(?:\A|\n)From - ")
+HEADER_END = re.compile(rb"\r?\n\r?\n")
+MOZ_DELETED = 0x0008
+MOZ_READ = 0x0001
+
+_HEADER_PARSER = email.parser.BytesHeaderParser(policy=email.policy.default)
+_FULL_PARSER = email.parser.BytesParser(policy=email.policy.default)
+
+
+# ---------------------------------------------------------------- profile
+
+
+def find_profile() -> Path:
+    env = os.environ.get("THUNDERBIRD_PROFILE")
+    if env:
+        p = Path(env).expanduser()
+        if not (p / "prefs.js").exists():
+            raise RuntimeError(f"THUNDERBIRD_PROFILE={p} has no prefs.js")
+        return p
+    candidates = []
+    for root in PROFILE_ROOTS:
+        if not root.is_dir():
+            continue
+        for d in root.iterdir():
+            prefs = d / "prefs.js"
+            if prefs.exists() and ((d / "ImapMail").is_dir() or (d / "Mail").is_dir()):
+                candidates.append((prefs.stat().st_mtime, d))
+    if not candidates:
+        raise RuntimeError("No Thunderbird profile found; set THUNDERBIRD_PROFILE")
+    return max(candidates)[1]
+
+
+def _read_prefs(profile: Path) -> dict[str, str]:
+    prefs = {}
+    pat = re.compile(r'user_pref\("([^"]+)",\s*(.+)\);')
+    for line in (profile / "prefs.js").read_text(errors="replace").splitlines():
+        m = pat.match(line)
+        if m:
+            prefs[m.group(1)] = m.group(2).strip().strip('"')
+    return prefs
+
+
+@dataclass
+class Account:
+    key: str  # directory name, e.g. imap.zoho.com or "Local Folders"
+    label: str  # login / account name, e.g. someone@zoho.com
+    hostname: str
+    type: str
+    path: Path
+
+
+def list_accounts(profile: Path) -> list[Account]:
+    prefs = _read_prefs(profile)
+    accounts = []
+    for k, v in prefs.items():
+        m = re.fullmatch(r"mail\.server\.(server\d+)\.directory-rel", k)
+        if not m:
+            continue
+        s = m.group(1)
+        rel = v.replace("[ProfD]", "")
+        path = profile / rel
+        if not path.is_dir():
+            continue
+        accounts.append(
+            Account(
+                key=path.name,
+                label=prefs.get(f"mail.server.{s}.name") or prefs.get(f"mail.server.{s}.userName", path.name),
+                hostname=prefs.get(f"mail.server.{s}.hostname", ""),
+                type=prefs.get(f"mail.server.{s}.type", ""),
+                path=path,
+            )
+        )
+    accounts.sort(key=lambda a: a.key)
+    return accounts
+
+
+def list_folders(account: Account) -> list[tuple[str, Path]]:
+    """Return (folder name like "[Gmail]/All Mail", mbox path) pairs."""
+    out = []
+
+    def walk(d: Path, prefix: str):
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix.lower() not in SKIP_SUFFIXES and not p.name.startswith("."):
+                if p.stat().st_size == 0 or _looks_like_mbox(p):
+                    out.append((prefix + p.name, p))
+            elif p.is_dir() and p.name.endswith(".sbd"):
+                walk(p, prefix + p.name[:-4] + "/")
+
+    walk(account.path, "")
+    return out
+
+
+def _looks_like_mbox(p: Path) -> bool:
+    try:
+        with open(p, "rb") as f:
+            return f.read(5) == b"From "
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- index
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER);
+CREATE TABLE IF NOT EXISTS msgs(
+  id INTEGER PRIMARY KEY, path TEXT, account TEXT, folder TEXT,
+  offset INTEGER, length INTEGER, date_ts INTEGER,
+  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER);
+CREATE INDEX IF NOT EXISTS msgs_path ON msgs(path, offset);
+CREATE INDEX IF NOT EXISTS msgs_date ON msgs(date_ts);
+"""
+
+
+class Store:
+    def __init__(self, profile: Path | None = None):
+        self.profile = profile or find_profile()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(CACHE_DIR / "index.sqlite", check_same_thread=False)
+        self.db.executescript(SCHEMA)
+        self.lock = threading.Lock()
+
+    def accounts(self) -> list[Account]:
+        return list_accounts(self.profile)
+
+    def resolve(self, account: str | None, folder: str | None) -> list[tuple[Account, str, Path]]:
+        """Folders matching the (case-insensitive substring) account and exact-or-substring folder filters."""
+        res = []
+        for a in self.accounts():
+            if account and account.lower() not in a.key.lower() and account.lower() not in a.label.lower():
+                continue
+            folders = list_folders(a)
+            if folder:
+                exact = [f for f in folders if f[0].lower() == folder.lower()]
+                folders = exact or [f for f in folders if folder.lower() in f[0].lower()]
+            res += [(a, name, path) for name, path in folders]
+        return res
+
+    # -- indexing
+
+    def refresh(self, targets: list[tuple[Account, str, Path]]) -> None:
+        with self.lock:
+            for acct, folder, path in targets:
+                self._refresh_file(acct, folder, path)
+            self.db.commit()
+
+    def _refresh_file(self, acct: Account, folder: str, path: Path) -> None:
+        st = path.stat()
+        key = str(path)
+        row = self.db.execute("SELECT size, mtime, last_start FROM files WHERE path=?", (key,)).fetchone()
+        if row and row[0] == st.st_size and row[1] == st.st_mtime:
+            return
+        start = 0
+        if row and st.st_size > row[0] and row[2] is not None:
+            # Grew: Thunderbird appended. Re-scan from the last known message start.
+            with open(path, "rb") as f:
+                f.seek(row[2])
+                if f.read(7) == b"From - ":
+                    start = row[2]
+        self.db.execute("DELETE FROM msgs WHERE path=? AND offset>=?", (key, start))
+        last_start = start
+        if st.st_size:
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                starts = [m.start() + (1 if mm[m.start()] == 0x0A else 0) for m in SEP.finditer(mm, start)]
+                rows = []
+                for i, s in enumerate(starts):
+                    e = starts[i + 1] if i + 1 < len(starts) else len(mm)
+                    rows.append(_header_row(mm, s, e, key, acct.key, folder))
+                    last_start = s
+                self.db.executemany(
+                    "INSERT INTO msgs(path, account, folder, offset, length, date_ts, sender, recipients,"
+                    " subject, message_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    [r for r in rows if r],
+                )
+        self.db.execute(
+            "INSERT OR REPLACE INTO files(path, size, mtime, last_start) VALUES (?,?,?,?)",
+            (key, st.st_size, st.st_mtime, last_start),
+        )
+
+    # -- queries
+
+    def search(
+        self,
+        *,
+        account=None,
+        folder=None,
+        text=None,
+        sender=None,
+        recipient=None,
+        subject=None,
+        since=None,
+        before=None,
+        unread_only=False,
+        body=None,
+        limit=25,
+        body_scan_limit=3000,
+    ) -> list[dict]:
+        targets = self.resolve(account, folder)
+        if not targets:
+            return []
+        self.refresh(targets)
+        where = [f"path IN ({','.join('?' * len(targets))})", "(status & ?) = 0"]
+        args: list = [str(t[2]) for t in targets] + [MOZ_DELETED]
+        for col, val in (("sender", sender), ("recipients", recipient), ("subject", subject)):
+            if val:
+                where.append(f"{col} LIKE ?")
+                args.append(f"%{val}%")
+        if text:
+            where.append("(sender LIKE ? OR recipients LIKE ? OR subject LIKE ?)")
+            args += [f"%{text}%"] * 3
+        if since:
+            where.append("date_ts >= ?")
+            args.append(_day_ts(since))
+        if before:
+            where.append("date_ts < ?")
+            args.append(_day_ts(before))
+        if unread_only:
+            where.append("(status & ?) = 0")
+            args.append(MOZ_READ)
+        sql = (
+            "SELECT id, path, offset, length, date_ts, sender, recipients, subject, message_id, account, folder, status"
+            f" FROM msgs WHERE {' AND '.join(where)} ORDER BY date_ts DESC"
+        )
+        with self.lock:
+            cur = self.db.execute(sql, args)
+            out, seen, scanned = [], set(), 0
+            for r in cur:
+                mid = r[8] or f"row{r[0]}"
+                if mid in seen:  # Gmail keeps copies in All Mail, Important, etc.
+                    continue
+                if body:
+                    scanned += 1
+                    if scanned > body_scan_limit:
+                        break
+                    if not _body_matches(r[1], r[2], r[3], body):
+                        continue
+                seen.add(mid)
+                out.append(
+                    {
+                        "id": r[0],
+                        "date": _fmt_ts(r[4]),
+                        "from": r[5],
+                        "to": r[6][:300],
+                        "subject": r[7],
+                        "account": r[9],
+                        "folder": r[10],
+                        "unread": not (r[11] & MOZ_READ),
+                    }
+                )
+                if len(out) >= limit:
+                    break
+        return out
+
+    def raw(self, msg_id: int) -> tuple[bytes, dict]:
+        with self.lock:
+            r = self.db.execute(
+                "SELECT path, offset, length, account, folder FROM msgs WHERE id=?", (msg_id,)
+            ).fetchone()
+        if not r:
+            raise KeyError(f"No message with id {msg_id}; run a search again (the index may have been rebuilt)")
+        with open(r[0], "rb") as f:
+            f.seek(r[1])
+            data = f.read(r[2])
+        if not data.startswith(b"From - "):
+            raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again")
+        # Drop the mbox "From - " separator line and un-escape >From lines.
+        data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+        data = re.sub(rb"(?m)^>(>*From )", rb"\1", data)
+        return data, {"account": r[3], "folder": r[4]}
+
+    def message(self, msg_id: int) -> tuple[EmailMessage, dict]:
+        data, meta = self.raw(msg_id)
+        return _FULL_PARSER.parsebytes(data), meta
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def _header_row(mm, s, e, path, account, folder):
+    chunk = mm[s : min(e, s + 65536)]
+    first_nl = chunk.find(b"\n")
+    if first_nl < 0:
+        return None
+    sep_line = chunk[:first_nl]
+    hdr_bytes = chunk[first_nl + 1 :]
+    m = HEADER_END.search(hdr_bytes)
+    if m:
+        hdr_bytes = hdr_bytes[: m.start()]
+    try:
+        h = _HEADER_PARSER.parsebytes(hdr_bytes + b"\r\n\r\n")
+    except Exception:
+        return None
+
+    def get(name):
+        try:
+            v = h.get(name)
+            return str(v) if v is not None else ""
+        except Exception:
+            raw = h.get_all(name, failobj=[""])
+            return str(raw[0]) if raw else ""
+
+    status = 0
+    try:
+        status = int(get("X-Mozilla-Status") or "0", 16)
+    except ValueError:
+        pass
+    ts = None
+    try:
+        ts = int(parsedate_to_datetime(get("Date")).timestamp())
+    except Exception:
+        try:
+            when = sep_line.decode("ascii", "replace")[7:].strip()
+            ts = int(datetime.strptime(when, "%a %b %d %H:%M:%S %Y").timestamp())
+        except Exception:
+            ts = 0
+    recipients = ", ".join(x for x in (get("To"), get("Cc")) if x)
+    return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), get("Message-ID").strip(), status)
+
+
+def _body_matches(path, offset, length, needle) -> bool:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        raw = f.read(length)
+    low = raw.lower()
+    nb = needle.lower().encode("utf-8", "ignore")
+    if nb in low:
+        return True
+    if b"base64" not in low and b"quoted-printable" not in low and b"=?" not in low:
+        return False
+    try:
+        msg = _FULL_PARSER.parsebytes(raw.split(b"\n", 1)[-1])
+        return needle.lower() in body_text(msg, 10**7).lower()
+    except Exception:
+        return False
+
+
+class _Text(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts, self.skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "head"):
+            self.skip += 1
+        elif tag in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "table"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "head") and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def html_to_text(s: str) -> str:
+    p = _Text()
+    try:
+        p.feed(s)
+    except Exception:
+        return html.unescape(re.sub(r"<[^>]+>", " ", s))
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t ]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def body_text(msg: EmailMessage, max_chars: int) -> str:
+    part = None
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+    except Exception:
+        pass
+    if part is None:
+        return ""
+    try:
+        content = part.get_content()
+    except Exception:
+        payload = part.get_payload(decode=True) or b""
+        content = payload.decode(part.get_content_charset() or "utf-8", "replace")
+    if part.get_content_type() == "text/html":
+        content = html_to_text(content)
+    return content[:max_chars]
+
+
+def attachments(msg: EmailMessage) -> list[dict]:
+    out = []
+    for part in msg.iter_attachments():
+        payload = part.get_payload(decode=True) or b""
+        out.append(
+            {"filename": part.get_filename() or "(unnamed)", "type": part.get_content_type(), "bytes": len(payload)}
+        )
+    return out
+
+
+def _day_ts(s: str) -> int:
+    d = datetime.fromisoformat(s)
+    return int((d if d.tzinfo else d.astimezone()).timestamp())
+
+
+def _fmt_ts(ts) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else ""

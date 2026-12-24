@@ -1,0 +1,11 @@
+{
+  "manifest_version": 2,
+  "name": "Thunderbird MCP Bridge",
+  "description": "Lets the local thunderbird-mcp server find messages and move them to Trash. It has no permission to delete mail permanently.",
+  "version": "0.1.0",
+  "browser_specific_settings": {
+    "gecko": { "id": "thunderbird-mcp@adnapengineering.local", "strict_min_version": "140.0" }
+  },
+  "permissions": ["nativeMessaging", "accountsRead", "messagesRead", "messagesMove"],
+  "background": { "scripts": ["background.js"], "persistent": true }
+}
