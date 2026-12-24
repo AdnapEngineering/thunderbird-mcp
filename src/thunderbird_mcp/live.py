@@ -50,12 +50,31 @@ def select(
             f"out. {_reason(e)}"
         )
     picked = [(accounts[m["account"]], m["headerMessageId"]) for m in got["messages"]]
+    notes = []
     if got["total"] > len(picked):
-        return picked, (
+        notes.append(
             f"Only the newest {len(picked)} of {got['total']} messages with this tag, star or unread state were "
             "searched. Use since and before to reach older ones."
         )
-    return picked, None
+    if missing := len(set(picked) - _in_files(store, account)):
+        notes.append(
+            f"Thunderbird has {missing} more with this tag, star or unread state that can't be searched here: not "
+            "downloaded yet, or without a usable Message-ID. Look for them in Thunderbird."
+        )
+    return picked, " ".join(notes) or None
+
+
+def _in_files(store: Store, account: str | None) -> set[tuple[str, str]]:
+    """The (account, Message-ID without angle brackets) of every message in the local files."""
+    targets = store.resolve(account, None)
+    store.refresh(targets)
+    with store.lock:
+        return set(
+            store.db.execute(
+                f"SELECT account, trim(message_id, '<>') FROM msgs WHERE path IN ({','.join('?' * len(targets))})",
+                [str(path) for _, _, path in targets],
+            )
+        )
 
 
 def add_state(store: Store, messages: list[dict]) -> str | None:

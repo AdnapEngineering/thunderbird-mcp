@@ -45,7 +45,7 @@ Reading uses the copy of your mail that Thunderbird already keeps on disk. The s
 
 The local copy can't show tags, and its read state is often out of date. It also can't move mail. Those go through a small Thunderbird add-on, so Thunderbird makes the change and syncs it as if you had done it yourself.
 
-**Built with** Python, the MCP Python SDK, SQLite and a Thunderbird WebExtension. More than 120 tests run the real server and add-on code against a made-up mailbox and a stand-in for Thunderbird.
+**Built with** Python, the MCP Python SDK, SQLite and a Thunderbird WebExtension. More than 140 tests run the real server and add-on code against a made-up mailbox and a stand-in for Thunderbird.
 
 ## Safety
 
@@ -53,7 +53,7 @@ Anyone can send you an email, and an email can contain text written to trick an 
 
 - **No sending and no permanent delete.** There is no tool for either, and the add-on doesn't have Thunderbird's permission to delete.
 - **Only previewed messages can be trashed**, once, within 15 minutes. Each one is checked again before it moves. The preview is for you to look at, but the server can't tell whether you did.
-- **Emails are marked as untrusted text**, and text you couldn't see in the message, such as hidden HTML, is left out. This lowers the risk but doesn't remove it. For example, text hidden by a stylesheet still gets through.
+- **Emails are marked as untrusted text**, and text you couldn't see in the message, such as hidden HTML, is left out. This lowers the risk but doesn't remove it. Some tricks still get through, such as text hidden by a stylesheet or made transparent.
 - **Attachments go to one folder** and never replace a file. An email can't choose where they go.
 - **No network port.** The server and the add-on talk through a private file only your user can open.
 

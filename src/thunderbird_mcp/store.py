@@ -9,6 +9,7 @@ Nothing in the Thunderbird profile is ever written.
 from __future__ import annotations
 
 import email
+import email.header
 import email.policy
 import json
 import mmap
@@ -24,7 +25,7 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from .text import body_text, clean, without_targets
+from .text import body_text, clean, short, without_targets
 
 HOME = Path.home()
 PROFILE_ROOTS = [
@@ -41,9 +42,11 @@ SEP = b"From - "  # starts every message in an mbox file, at the beginning of a 
 NEXT_SEP = re.compile(rb"\nFrom - ")
 HEADER_END = re.compile(rb"\r?\n\r?\n")
 MESSAGE_ID = re.compile(r"<([^<>]+)>")
+STATUS = re.compile(rb"\nX-Mozilla-Status: ([0-9a-fA-F]{4})\r?\n")  # Thunderbird writes it at the top
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
 MAX_DATE = 250_000_000_000  # in the year 9892; Python stops at 9999
+MAX_PARSED = 2_000  # Python takes minutes over very long headers
 BODY_SECONDS = 20  # how long one search may spend reading messages for `body`
 
 _HEADER_PARSER = email.parser.BytesHeaderParser(policy=email.policy.default)
@@ -146,7 +149,8 @@ def _looks_like_mbox(p: Path) -> bool:
 # Scripts outside this repo read msgs directly, so add columns but don't rename or drop them.
 # AUTOINCREMENT: the id of a deleted message is never given to another one.
 # files.version: the version that read the folder. Older sessions leave it NULL, and in_reply_to and refs too.
-SCHEMA_VERSION = 2
+# Version 3 has the columns of version 2, but reads headers differently, so every folder is read again.
+SCHEMA_VERSION = 3
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER,"
     " version INTEGER)",
@@ -192,6 +196,7 @@ class Store:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(CACHE_DIR / "index.sqlite", check_same_thread=False, timeout=30)
         _prepare(self.db)
+        self.db.create_function("shows", 2, lambda text, needle: needle in clean(text or "").lower())
         self.lock = threading.Lock()
 
     def accounts(self) -> list[Account]:
@@ -212,58 +217,83 @@ class Store:
 
     # -- indexing
 
-    def refresh(self, targets: list[tuple[Account, str, Path]]) -> None:
+    def refresh(self, targets: list[tuple[Account, str, Path]]) -> list[str]:
+        """Bring these folders up to date. Returns the ones that could not be read, for not_read()."""
+        failed = []
         with self.lock:
             for acct, folder, path in targets:
-                self._refresh_file(acct, folder, path)
-                self.db.commit()  # after each folder, so other sessions don't wait for all of them
+                try:
+                    with self.db:  # saves each folder on its own, or undoes it, so other sessions never wait long
+                        self._refresh_file(acct, folder, path)
+                except sqlite3.Error:  # a busy or damaged index: the other folders would fail too
+                    raise
+                except Exception:
+                    failed.append(f"{acct.label}/{folder}")
+        return failed
 
     def _refresh_file(self, acct: Account, folder: str, path: Path) -> None:
         st = path.stat()
         key = str(path)
-        row = self.db.execute(
+        seen = self.db.execute(
             "SELECT size, mtime, last_start FROM files WHERE path=? AND version>=?", (key, SCHEMA_VERSION)
         ).fetchone()
-        if row and row[0] == st.st_size and row[1] == st.st_mtime:
+        if seen and seen[0] == st.st_size and seen[1] == st.st_mtime:
             return
-        start = 0
-        if row and st.st_size > row[0] and row[2] is not None:
-            # Grew: Thunderbird appended. Re-scan from the last known message start.
-            with open(path, "rb") as f:
-                f.seek(row[2])
-                if f.read(len(SEP)) == SEP:
-                    start = row[2]
-        # A message keeps its id when its folder is indexed again, matched by its Message-ID header. One without
-        # that header keeps it if it is still in the same place and everything else is the same too.
-        known: dict[str | tuple, list[int]] = {}
+        rows, flags, start, last_start = [], [], 0, 0
+        if st.st_size:
+            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                if seen and st.st_size > seen[0] and self._is_unmoved(mm, key, seen[2]):
+                    # Grew: Thunderbird appended. Re-scan from the last known message start.
+                    start = last_start = seen[2]
+                    flags = self._changed_flags(mm, key, start)
+                # The scan can begin at a message, so look there as well as after each line break.
+                starts = [start] if mm[start : start + len(SEP)] == SEP else []
+                starts += [m.start() + 1 for m in NEXT_SEP.finditer(mm, start)]
+                for i, s in enumerate(starts):
+                    e = starts[i + 1] if i + 1 < len(starts) else len(mm)
+                    rows.append(_header_row(mm, s, e, key, acct.key, folder))
+                    last_start = s
+        # A message keeps its id when its folder is indexed again, if its size and headers are the same. The
+        # Message-ID alone isn't enough, because some senders use one for different messages. Without a Message-ID,
+        # it must also be in the same place.
+        known: dict[tuple, list[int]] = {}
         gone = self.db.execute(
             "DELETE FROM msgs WHERE path=? AND offset>=?"
             " RETURNING id, offset, length, date_ts, sender, recipients, subject, message_id",
             (key, start),
         )
         for old_id, *rest in sorted(gone.fetchall(), key=lambda r: r[0]):
-            known.setdefault(rest[-1] or tuple(rest), []).append(old_id)
-        last_start = start
-        if st.st_size:
-            with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                # The scan can begin at a message, so look there as well as after each line break.
-                starts = [start] if mm[start : start + len(SEP)] == SEP else []
-                starts += [m.start() + 1 for m in NEXT_SEP.finditer(mm, start)]
-                rows = []
-                for i, s in enumerate(starts):
-                    e = starts[i + 1] if i + 1 < len(starts) else len(mm)
-                    rows.append(_header_row(mm, s, e, key, acct.key, folder))
-                    last_start = s
-                ids = [known[k].pop(0) if r and known.get(k := r[9] or r[3:10]) else None for r in rows]
-                self.db.executemany(
-                    "INSERT INTO msgs(id, path, account, folder, offset, length, date_ts, sender, recipients,"
-                    " subject, message_id, status, in_reply_to, refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    [(i, *r) for i, r in zip(ids, rows) if r],
-                )
+            known.setdefault(_same_as(*rest), []).append(old_id)
+        rows = [r for r in rows if r]
+        ids = [same.pop(0) if (same := known.get(_same_as(*r[3:10]))) else None for r in rows]
+        self.db.executemany(
+            "INSERT INTO msgs(id, path, account, folder, offset, length, date_ts, sender, recipients,"
+            " subject, message_id, status, in_reply_to, refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(i, *r) for i, r in zip(ids, rows)],
+        )
+        self.db.executemany("UPDATE msgs SET status=? WHERE id=?", flags)
         self.db.execute(
             "INSERT OR REPLACE INTO files(path, size, mtime, last_start, version) VALUES (?,?,?,?,?)",
             (key, st.st_size, st.st_mtime, last_start, SCHEMA_VERSION),
         )
+
+    def _is_unmoved(self, mm, key: str, offset: int) -> bool:
+        """Whether the message indexed at this place is still there. If not, the folder was compacted first."""
+        row = self.db.execute(
+            "SELECT date_ts, sender, recipients, subject, message_id FROM msgs WHERE path=? AND offset=?", (key, offset)
+        ).fetchone()
+        return row is not None and mm[offset : offset + len(SEP)] == SEP and _identity(mm, offset, len(mm)) == row
+
+    def _changed_flags(self, mm, key: str, before: int) -> list[tuple[int, int]]:
+        """(status, id) of earlier messages marked read or deleted since. Thunderbird changes those in place."""
+        out = []
+        for id, offset, status in self.db.execute(
+            "SELECT id, offset, status FROM msgs WHERE path=? AND offset<?", (key, before)
+        ):
+            m = STATUS.search(mm, offset, offset + 300)
+            if m and int(m[1], 16) != status:
+                out.append((int(m[1], 16), id))
+        return out
 
     # -- queries
 
@@ -292,17 +322,17 @@ class Store:
         if not targets:
             note = "No account or folder matches, so nothing was searched. See list_accounts for the names."
             return {"messages": [], "has_more": False, "truncated": False, "note": note}
-        self.refresh(targets)
+        failed = self.refresh(targets)
         where = [f"path IN ({','.join('?' * len(targets))})", "(status & ?) = 0"]
         args: list = [str(t[2]) for t in targets] + [MOZ_DELETED]
         for col, val in (("sender", sender), ("recipients", recipient), ("subject", subject)):
             if val:
-                where.append(f"instr(lower({col}), lower(?))")  # not LIKE, where % and _ are wildcards
-                args.append(val)
+                where.append(f"shows({col}, ?)")  # as the results show it, and with % and _ as plain characters
+                args.append(clean(val).lower())
         if text:
             cols = ("sender", "recipients", "subject")
-            where.append(f"({' OR '.join(f'instr(lower({c}), lower(?))' for c in cols)})")
-            args += [text] * 3
+            where.append(f"({' OR '.join(f'shows({c}, ?)' for c in cols)})")
+            args += [clean(text).lower()] * 3
         if since:
             where.append("date_ts >= ?")
             args.append(_day_ts(since))
@@ -330,17 +360,18 @@ class Store:
             has_more, truncated, unreadable, checked = False, False, 0, None
             deadline = time.monotonic() + BODY_SECONDS
             for r in cur:
-                mid = r[8] or f"row{r[0]}"
-                # Gmail keeps copies in All Mail, Important, etc. Some senders reuse a Message-ID, so a message
-                # is only skipped without reading it if its length and indexed headers equal those of a miss.
-                if mid in seen or r[3:9] in misses:
+                # Gmail keeps copies in All Mail, Important, etc. Some senders use one Message-ID for different
+                # messages, so a copy must have the same date, sender and subject too. To skip a message without
+                # reading it, its length and indexed headers must equal those of a miss.
+                copy = r[4:9] if r[8] else r[0]
+                if copy in seen or r[3:9] in misses:
                     continue
                 if body and time.monotonic() > deadline:
                     truncated = True
                     break
                 checked = r[4]
                 try:
-                    if body and not _body_matches(r[1], r[2], r[3], body):
+                    if body and not _body_matches(_load(*r[1:4], r[4:9]), body):
                         misses.add(r[3:9])
                         continue
                 except Exception:
@@ -349,14 +380,14 @@ class Store:
                 if len(out) >= limit:
                     has_more = True
                     break
-                seen.add(mid)
+                seen.add(copy)
                 out.append(
                     {
                         "id": r[0],
                         "date": _fmt_ts(r[4]),
-                        "from": clean(r[5]),
-                        "to": clean(r[6])[:300],
-                        "subject": clean(r[7]),
+                        "from": short(r[5]),
+                        "to": short(r[6]),
+                        "subject": short(r[7]),
                         "account": r[9],
                         "folder": r[10],
                     }
@@ -364,8 +395,8 @@ class Store:
                 if body and len(out) == limit:
                     # The list is full: look only briefly for one more match, to know if there are more.
                     deadline = min(deadline, time.monotonic() + 2)
-        found = {"messages": out, "has_more": has_more, "truncated": truncated}
-        notes = []
+        found = {"messages": out, "has_more": has_more, "truncated": truncated or bool(failed)}
+        notes = [not_read(failed)] if failed else []
         if has_more or truncated:
             # Includes the second of the last message checked, as others may share it.
             resume = datetime.fromtimestamp(checked + 1).astimezone().isoformat()
@@ -386,16 +417,16 @@ class Store:
     def raw(self, msg_id: int) -> tuple[bytes, dict]:
         with self.lock:
             r = self.db.execute(
-                "SELECT path, offset, length, account, folder, message_id FROM msgs WHERE id=?", (msg_id,)
+                "SELECT path, offset, length, account, folder, date_ts, sender, recipients, subject, message_id"
+                " FROM msgs WHERE id=?",
+                (msg_id,),
             ).fetchone()
         if not r:
             raise KeyError(f"No message with id {msg_id}; run a search again (the index may have been rebuilt)")
-        with open(r[0], "rb") as f:
-            f.seek(r[1])
-            data = f.read(r[2])
-        if not data.startswith(SEP) or _message_id(data) != r[5]:
-            raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again")
-        return _unwrap(data), {"account": r[3], "folder": r[4]}
+        try:
+            return _load(*r[:3], r[5:]), {"account": r[3], "folder": r[4]}
+        except LookupError as e:
+            raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again") from e
 
     def message(self, msg_id: int) -> tuple[EmailMessage, dict]:
         data, meta = self.raw(msg_id)
@@ -405,10 +436,52 @@ class Store:
 # ---------------------------------------------------------------- helpers
 
 
-def _message_id(data: bytes) -> str:
-    """The Message-ID header of a message as stored in the file, separator line included."""
-    row = _header_row(data, 0, len(data), "", "", "")
-    return row[9] if row else ""
+def not_read(folders: list[str]) -> str:
+    """A note about folders that refresh could not read."""
+    return f"Could not read {', '.join(folders)}, so mail there may be missing from this result or out of date."
+
+
+def _identity(data, start: int, end: int) -> tuple | None:
+    """What tells a message in a mail file from others: its date, sender, recipients, subject and Message-ID."""
+    row = _header_row(data, start, end, "", "", "")
+    return row and row[5:10]
+
+
+def _same_as(offset, length, *identity) -> tuple:
+    """Equal for a message before and after its folder is indexed again."""
+    return (length, *identity) if identity[-1] else (offset, length, *identity)
+
+
+def _load(path, offset, length, identity) -> bytes:
+    """An indexed message from its mail file. Raises LookupError if another message is there now."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(length)
+    if not data.startswith(SEP) or _identity(data, 0, len(data)) != tuple(identity):
+        raise LookupError("the folder changed")
+    return _unwrap(data)
+
+
+def header(msg: EmailMessage, name: str) -> str:
+    """One header as text.
+
+    Python's parser raises on some malformed headers and takes minutes over very long ones, and anyone can send
+    either. Those are decoded in a simpler way instead. So are lists of message ids, which it cuts short.
+    """
+    raw = next((str(v) for k, v in msg.raw_items() if k.lower() == name.lower()), "")
+    if len(raw) <= MAX_PARSED and name not in ("Message-ID", "In-Reply-To", "References"):
+        try:
+            return str(msg.get(name, "")).encode("utf-8", "replace").decode()
+        except Exception:
+            pass
+    text = " ".join(raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace").split())
+    if "=?" not in text or len(text) > 5 * MAX_PARSED:
+        return text
+    try:
+        parts = email.header.decode_header(text)
+        return "".join(p if isinstance(p, str) else p.decode(charset or "ascii", "replace") for p, charset in parts)
+    except Exception:  # an unknown character set or broken encoding
+        return text
 
 
 def message_ids(header: str) -> list[str]:
@@ -426,22 +499,14 @@ def _header_row(mm, s, e, path, account, folder):
     m = HEADER_END.search(hdr_bytes)
     if m:
         hdr_bytes = hdr_bytes[: m.start()]
-    try:
-        h = _HEADER_PARSER.parsebytes(hdr_bytes + b"\r\n\r\n")
-    except Exception:
-        return None
+    h = _HEADER_PARSER.parsebytes(hdr_bytes + b"\r\n\r\n")
 
     def get(name):
-        try:
-            v = h.get(name)
-            return str(v) if v is not None else ""
-        except Exception:
-            raw = h.get_all(name, failobj=[""])
-            return str(raw[0]) if raw else ""
+        return header(h, name)
 
     status = 0
     try:
-        status = int(get("X-Mozilla-Status") or "0", 16)
+        status = int(get("X-Mozilla-Status") or "0", 16) & 0xFFFF
     except ValueError:
         pass
     ts = None
@@ -456,7 +521,8 @@ def _header_row(mm, s, e, path, account, folder):
         except Exception:
             ts = 0
     recipients = ", ".join(x for x in (get("To"), get("Cc")) if x)
-    mid = get("Message-ID").strip()
+    mid = get("Message-ID")
+    mid = (m[0] if (m := MESSAGE_ID.search(mid)) else mid)[:1000]
     parents = [" ".join(message_ids(get(name))) for name in ("In-Reply-To", "References")]
     return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), mid, status, *parents)
 
@@ -467,16 +533,19 @@ def _unwrap(data: bytes) -> bytes:
     return re.sub(rb"\n>(>*From )", rb"\n\1", data)
 
 
-def _body_matches(path, offset, length, needle) -> bool:
-    """Whether needle is in the text get_message shows, ignoring case and line breaks. Raises if it can't be read."""
-    with open(path, "rb") as f:
-        f.seek(offset)
-        data = f.read(length)
-    if not data.startswith(SEP):
-        raise ValueError("the folder changed during the search")
-    text = " ".join(body_text(_FULL_PARSER.parsebytes(_unwrap(data)), sys.maxsize).lower().split())
+def _body_matches(message: bytes, needle: str) -> bool:
+    """Whether needle is in the text get_message shows, ignoring case and line breaks."""
+    text = " ".join(body_text(_FULL_PARSER.parsebytes(message), sys.maxsize).lower().split())
     needle = " ".join(needle.lower().split())
     return needle in text or needle in without_targets(text)
+
+
+def filename(part: EmailMessage) -> str:
+    """An attachment's name exactly as sent. Show it with short(), and match on either."""
+    try:
+        return part.get_filename() or "(unnamed)"
+    except Exception:  # a malformed header
+        return "(unnamed)"
 
 
 def attachments(msg: EmailMessage) -> list[dict]:
@@ -486,8 +555,8 @@ def attachments(msg: EmailMessage) -> list[dict]:
         out.append(
             {
                 "position": position,
-                "filename": part.get_filename() or "(unnamed)",
-                "type": part.get_content_type(),
+                "filename": short(filename(part)),
+                "type": short(part.get_content_type()),
                 "bytes": len(payload),
             }
         )

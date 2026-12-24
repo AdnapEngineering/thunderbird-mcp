@@ -7,6 +7,9 @@ const folders = [
   F("y-inbox", "y", "/Inbox", ["inbox"]), F("y-trash", "y", "/Trash", ["trash"]), F("y-oldtrash", "y", "/Trash/old"),
   F("g-inbox", "g", "/INBOX", ["inbox"]), F("g-all", "g", "/[Gmail]/All Mail", ["archives"]),
   F("g-trash", "g", "/[Gmail]/Trash", ["trash"]),
+  // Mail here must never be cleared out, even from a sender the user asked for.
+  ...["sent", "drafts", "templates", "outbox"].map((use) => F(`y-${use}`, "y", `/${use}`, [use])),
+  { ...F("y-search", "y", "/Saved search"), isVirtual: true },
 ];
 const M = (id, f, author, subject, day, mid) => ({
   id, author, subject, date: new Date(`2026-12-${day}T00:00:00Z`), headerMessageId: mid || `m${id}@x`,
@@ -16,8 +19,10 @@ const msgs = [
   M(1, "y-inbox", "Shop <news@shop.com>", "sale 1", "01"), M(2, "y-inbox", "Shop <news@shop.com>", "sale 2", "03"),
   M(3, "y-inbox", "Shop <orders@shop.com>", "order", "02"), M(4, "y-trash", "news@shop.com", "old", "01"),
   M(10, "g-inbox", "news@shop.com", "g", "01", "same@x"), M(11, "g-all", "news@shop.com", "g", "01", "same@x"),
+  M(5, "y-inbox", "Other <fakenews@shop.com>", "not the sender", "04"),
+  ...["sent", "drafts", "templates", "outbox", "oldtrash", "search"].map((f, i) =>
+    M(20 + i, `y-${f}`, "Shop <news@shop.com>", `in ${f}`, "05")),
 ];
-const addr = (a) => (/<(.+)>/.exec(a) || [0, a])[1].toLowerCase();
 // A message holds the key of a tag; people see the name.
 const tags = [{ key: "$label1", tag: "Interview" }, { key: "jobalert", tag: "Job alert" }]
   .map((t) => ({ ...t, color: "#000080", ordinal: "" }));
@@ -29,7 +34,8 @@ const list = (x) => (Array.isArray(x) ? x : [x]);
 
 function matches(m, q) {
   const required = Object.keys(q.tags?.tags || {}).filter((k) => q.tags.tags[k]);
-  return (!q.author || addr(m.author) === q.author) &&
+  // A part of the author is enough, as in Thunderbird.
+  return (!q.author || m.author.toLowerCase().includes(q.author.toLowerCase())) &&
     (!q.headerMessageId || m.headerMessageId === q.headerMessageId) && // no angle brackets on either side
     (q.unread === undefined || m.read === !q.unread) && (q.flagged === undefined || m.flagged === q.flagged) &&
     (!required.length || required[q.tags.mode === "any" ? "some" : "every"]((k) => m.tags.includes(k))) &&
@@ -76,7 +82,7 @@ const cmds = { // for the tests only
   },
   sleep: ({ ms }) => new Promise((done) => setTimeout(done, ms)),
   state: async () => Object.fromEntries(msgs.map((m) => [m.id, m.folder.id])),
-  swap: async ({ id }) => { msgs.find((m) => m.id === id).headerMessageId = "other@x"; },
+  swap: async ({ id, ...now }) => { Object.assign(msgs.find((m) => m.id === id), now); },
 };
 const send = (msg) => {
   const b = Buffer.from(JSON.stringify(msg)), h = Buffer.alloc(4);

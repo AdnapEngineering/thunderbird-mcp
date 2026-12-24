@@ -133,6 +133,12 @@ class StatusTest(LiveTest):
         self.assertFalse({"read", "starred", "tags", "unread"} & set(found["gone"]))
         self.assertRegex(self.note, "^1 of these messages")
 
+    def test_dates_that_thunderbird_reads_differently(self):
+        self.start_thunderbird()
+        self.file("y-inbox", "odd date")
+        bridge.call("add", folder="y-inbox", date="2026-12-08T09:00:00Z", mid="odd date@x", read=True)
+        self.assertTrue(self.search()["odd date"]["read"])
+
     def test_message_without_a_message_id(self):
         self.start_thunderbird()
         self.write_folder("INBOX", message("bare", message_id=""))
@@ -163,6 +169,18 @@ class SelectTest(LiveTest):
         self.assertEqual(list(self.search(tag="job alert", query="TUES")), ["tuesday"])
         self.assertEqual(list(self.search(tag="interview", since="2026-12-05", before="2026-12-06")), ["tuesday"])
         self.assertEqual(self.search(tag="interview", account="nobody"), {})
+
+    def test_says_when_a_match_is_not_in_the_local_files(self):
+        bridge.call("add", folder="g-inbox", date="2026-12-08T12:00:00Z", mid="new@x", tags=["$label1"])
+        out = server.search_messages(tag="interview", account="gmail")
+        self.assertEqual((out["messages"], out["truncated"]), ([], True))
+        self.assertIn("Thunderbird has 1 more", out["note"])
+        out = server.search_messages(tag="job alert")
+        self.assertEqual((len(out["messages"]), out["truncated"], out.get("note")), (2, False, None))
+
+    def test_a_capped_filter_is_an_incomplete_search(self):
+        with mock.patch.object(live, "MAX_SELECT", 1):
+            self.assertTrue(server.search_messages(tag="interview")["truncated"])
 
     def test_unknown_tag_lists_the_real_ones(self):
         with self.assertRaisesRegex(bridge.BridgeError, 'No tag called "intervew".*Interview, Job alert'):
