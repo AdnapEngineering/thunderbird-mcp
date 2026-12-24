@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import email
 import email.policy
-import html
 import mmap
 import os
 import re
@@ -20,8 +19,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
-from html.parser import HTMLParser
 from pathlib import Path
+
+from .text import body_text, clean
 
 HOME = Path.home()
 PROFILE_ROOTS = [
@@ -308,9 +308,9 @@ class Store:
                     {
                         "id": r[0],
                         "date": _fmt_ts(r[4]),
-                        "from": r[5],
-                        "to": r[6][:300],
-                        "subject": r[7],
+                        "from": clean(r[5]),
+                        "to": clean(r[6])[:300],
+                        "subject": clean(r[7]),
                         "account": r[9],
                         "folder": r[10],
                         "unread": not (r[11] & MOZ_READ),
@@ -407,55 +407,6 @@ def _body_matches(path, offset, length, needle) -> bool:
         return needle.lower() in body_text(msg, 10**7).lower()
     except Exception:
         return False
-
-
-class _Text(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.parts, self.skip = [], 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "head"):
-            self.skip += 1
-        elif tag in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "table"):
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style", "head") and self.skip:
-            self.skip -= 1
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
-
-
-def html_to_text(s: str) -> str:
-    p = _Text()
-    try:
-        p.feed(s)
-    except Exception:
-        return html.unescape(re.sub(r"<[^>]+>", " ", s))
-    text = "".join(p.parts)
-    text = re.sub(r"[ \t ]+", " ", text)
-    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
-
-
-def body_text(msg: EmailMessage, max_chars: int) -> str:
-    part = None
-    try:
-        part = msg.get_body(preferencelist=("plain", "html"))
-    except Exception:
-        pass
-    if part is None:
-        return ""
-    try:
-        content = part.get_content()
-    except Exception:
-        payload = part.get_payload(decode=True) or b""
-        content = payload.decode(part.get_content_charset() or "utf-8", "replace")
-    if part.get_content_type() == "text/html":
-        content = html_to_text(content)
-    return content[:max_chars]
 
 
 def attachments(msg: EmailMessage) -> list[dict]:

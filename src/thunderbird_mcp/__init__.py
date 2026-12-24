@@ -8,7 +8,8 @@ import sys
 from mcp.server.mcpserver import MCPServer
 
 from . import bridge, downloads
-from .store import Store, attachments, body_text, list_folders
+from .store import Store, attachments, list_folders
+from .text import body_text, clean
 
 mcp = MCPServer(
     "thunderbird",
@@ -101,7 +102,7 @@ def get_message(id: int, max_chars: int = 20000) -> dict:
     hdr = {k: str(msg.get(k, "")) for k in ("From", "To", "Cc", "Reply-To", "Date", "Subject", "Message-ID")}
     return {
         **meta,
-        "headers": {k: v for k, v in hdr.items() if v},
+        "headers": {k: v if k == "Message-ID" else clean(v) for k, v in hdr.items() if v},
         "body": _untrusted(body_text(msg, max_chars)),
         "attachments": attachments(msg),
     }
