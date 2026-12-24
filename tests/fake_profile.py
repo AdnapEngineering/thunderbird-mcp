@@ -67,6 +67,8 @@ class ProfileTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         os.environ.pop("THUNDERBIRD_MCP_ATTACHMENTS", None)
+        # Nothing listens here, as when Thunderbird is closed. Without it, searches would ask the real Thunderbird.
+        os.environ["THUNDERBIRD_MCP_SOCKET"] = str(self.tmp / "tb.sock")
         self.addCleanup(lambda: thunderbird_mcp._store and thunderbird_mcp._store.db.close())
         self._mtime = 1_800_000_000
 

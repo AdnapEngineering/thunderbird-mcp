@@ -7,7 +7,7 @@ import sys
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bridge, downloads
+from . import bridge, downloads, live
 from .store import Store, attachments, body_text, list_folders
 
 mcp = MCPServer(
@@ -63,6 +63,8 @@ def search_messages(
     since: str | None = None,
     before: str | None = None,
     unread_only: bool = False,
+    starred_only: bool = False,
+    tag: str | None = None,
     limit: int = 25,
 ) -> dict:
     """Search mail, newest first. All filters are optional, case-insensitive substrings, combined with AND.
@@ -71,10 +73,16 @@ def search_messages(
     body: text in the message body (slower; scans up to 3000 newest candidates, so narrow with other filters).
     account: e.g. "zoho", "yahoo", "gmail", or a login address. folder: e.g. "INBOX", "Sent", "[Gmail]/All Mail".
     since/before: dates as YYYY-MM-DD (since inclusive, before exclusive).
+    tag: a tag in Thunderbird, by its whole name. tag and starred_only only work while Thunderbird is running.
     With no filters, returns the newest messages across every account and folder.
-    Returns {"messages": [...]}.
+    Returns {"messages": [...]}. read, starred and tags come live from Thunderbird; if missing, "note" says why.
     """
-    found = store().search(
+    s = store()
+    picked, note = live.select(
+        s, tag=tag, starred=starred_only, unread=unread_only, account=account, folder=folder, since=since, before=before
+    )
+    from_files = unread_only and picked is None  # Thunderbird couldn't say, and the note explains it
+    found = s.search(
         account=account,
         folder=folder,
         text=query,
@@ -83,11 +91,16 @@ def search_messages(
         subject=subject,
         since=since,
         before=before,
-        unread_only=unread_only,
+        unread_only=from_files,
+        picked=picked,
         body=body,
         limit=max(1, min(limit, 200)),
     )
-    return {"messages": found}
+    notes = [note, None if from_files else live.add_state(s, found)]
+    out: dict = {"messages": found}
+    if any(notes):
+        out["note"] = " ".join(n for n in notes if n)
+    return out
 
 
 @mcp.tool()

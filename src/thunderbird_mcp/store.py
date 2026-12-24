@@ -11,6 +11,7 @@ from __future__ import annotations
 import email
 import email.policy
 import html
+import json
 import mmap
 import os
 import re
@@ -260,6 +261,7 @@ class Store:
         since=None,
         before=None,
         unread_only=False,
+        picked=None,
         body=None,
         limit=25,
         body_scan_limit=3000,
@@ -286,6 +288,12 @@ class Store:
         if unread_only:
             where.append("(status & ?) = 0")
             args.append(MOZ_READ)
+        if picked is not None:  # (account, Message-ID without angle brackets) pairs, from live.select
+            where.append(
+                "(account, trim(message_id, '<>')) IN"
+                " (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
+            )
+            args.append(json.dumps(picked))
         sql = (
             "SELECT id, path, offset, length, date_ts, sender, recipients, subject, message_id, account, folder, status"
             f" FROM msgs WHERE {' AND '.join(where)} ORDER BY date_ts DESC"
@@ -313,7 +321,6 @@ class Store:
                         "subject": r[7],
                         "account": r[9],
                         "folder": r[10],
-                        "unread": not (r[11] & MOZ_READ),
                     }
                 )
                 if len(out) >= limit:
