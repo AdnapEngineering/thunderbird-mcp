@@ -3,6 +3,7 @@
 MCP server for a local Thunderbird profile.
 
 - **Reading** (`list_accounts`, `search_messages`, `get_message`, `save_attachment`) uses the profile's offline mbox files. It can lag behind the server.
+- **Attachments** are saved to `~/Downloads/thunderbird-attachments`, and never replace a file. Set `THUNDERBIRD_MCP_ATTACHMENTS` to use another folder.
 - **Clearing out senders** (`preview_trash`, then `trash_messages`) goes through a small Thunderbird add-on, so it sees live folders and Thunderbird syncs the move. Messages go to the account's Trash. The add-on doesn't request the `messagesDelete` permission, so it can't delete permanently.
 
 ```
@@ -36,4 +37,6 @@ Don't run both Thunderbirds at once. Once the new one works, `flatpak uninstall 
 
 ## Tests
 
-`uv run python -m unittest discover tests` (needs node) runs the real host and add-on code against a fake Thunderbird.
+`uv run python -m unittest discover tests` (needs node) runs the real host and add-on code against a fake Thunderbird, and the mail reader against a made-up profile.
+
+The mail index is `~/.cache/thunderbird-mcp/index.sqlite`. Other scripts read its `msgs` table, so add columns but don't rename or remove them.
