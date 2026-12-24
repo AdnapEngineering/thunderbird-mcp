@@ -10,18 +10,21 @@ from __future__ import annotations
 
 import email
 import email.policy
-import html
+import json
 import mmap
 import os
 import re
 import sqlite3
+import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
-from html.parser import HTMLParser
 from pathlib import Path
+
+from .text import body_text, clean, without_targets
 
 HOME = Path.home()
 PROFILE_ROOTS = [
@@ -37,8 +40,11 @@ SKIP_SUFFIXES = {".msf", ".dat", ".json", ".html", ".sqlite", ".mozmsgs", ".tmp"
 SEP = b"From - "  # starts every message in an mbox file, at the beginning of a line
 NEXT_SEP = re.compile(rb"\nFrom - ")
 HEADER_END = re.compile(rb"\r?\n\r?\n")
+MESSAGE_ID = re.compile(r"<([^<>]+)>")
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
+MAX_DATE = 250_000_000_000  # in the year 9892; Python stops at 9999
+BODY_SECONDS = 20  # how long one search may spend reading messages for `body`
 
 _HEADER_PARSER = email.parser.BytesHeaderParser(policy=email.policy.default)
 _FULL_PARSER = email.parser.BytesParser(policy=email.policy.default)
@@ -139,13 +145,16 @@ def _looks_like_mbox(p: Path) -> bool:
 
 # Scripts outside this repo read msgs directly, so add columns but don't rename or drop them.
 # AUTOINCREMENT: the id of a deleted message is never given to another one.
-SCHEMA_VERSION = 1
+# files.version: the version that read the folder. Older sessions leave it NULL, and in_reply_to and refs too.
+SCHEMA_VERSION = 2
 SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER)",
+    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER,"
+    " version INTEGER)",
     """CREATE TABLE IF NOT EXISTS msgs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, account TEXT, folder TEXT,
   offset INTEGER, length INTEGER, date_ts INTEGER,
-  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER)""",
+  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER,
+  in_reply_to TEXT, refs TEXT)""",
     "CREATE INDEX IF NOT EXISTS msgs_path ON msgs(path, offset)",
     "CREATE INDEX IF NOT EXISTS msgs_date ON msgs(date_ts)",
 )
@@ -163,13 +172,17 @@ def _prepare(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE msgs RENAME TO msgs_v0")
             db.execute("DROP INDEX IF EXISTS msgs_path")
             db.execute("DROP INDEX IF EXISTS msgs_date")
+        elif version == 1:
+            db.execute("ALTER TABLE msgs ADD COLUMN in_reply_to TEXT")
+            db.execute("ALTER TABLE msgs ADD COLUMN refs TEXT")
+        # Start with no folder marked as read, so each is read again once. That fills the new columns, and brings
+        # back the messages that sessions older than version 1 lost each time a folder grew.
+        db.execute("DROP TABLE IF EXISTS files")
         for statement in SCHEMA:
             db.execute(statement)
         if old:
-            db.execute("INSERT INTO msgs SELECT * FROM msgs_v0")
+            db.execute("INSERT INTO msgs SELECT *, NULL, NULL FROM msgs_v0")
             db.execute("DROP TABLE msgs_v0")
-            # Older versions lost a message each time a folder grew, so read every folder again.
-            db.execute("DELETE FROM files")
         db.execute(f"PRAGMA user_version = {max(version, SCHEMA_VERSION)}")
 
 
@@ -203,12 +216,14 @@ class Store:
         with self.lock:
             for acct, folder, path in targets:
                 self._refresh_file(acct, folder, path)
-            self.db.commit()
+                self.db.commit()  # after each folder, so other sessions don't wait for all of them
 
     def _refresh_file(self, acct: Account, folder: str, path: Path) -> None:
         st = path.stat()
         key = str(path)
-        row = self.db.execute("SELECT size, mtime, last_start FROM files WHERE path=?", (key,)).fetchone()
+        row = self.db.execute(
+            "SELECT size, mtime, last_start FROM files WHERE path=? AND version>=?", (key, SCHEMA_VERSION)
+        ).fetchone()
         if row and row[0] == st.st_size and row[1] == st.st_mtime:
             return
         start = 0
@@ -218,12 +233,16 @@ class Store:
                 f.seek(row[2])
                 if f.read(len(SEP)) == SEP:
                     start = row[2]
-        # A message keeps its id when its folder is indexed again, matched by its Message-ID header.
-        known: dict[str, list[int]] = {}
-        gone = self.db.execute("DELETE FROM msgs WHERE path=? AND offset>=? RETURNING id, message_id", (key, start))
-        for old_id, mid in sorted(gone.fetchall()):
-            if mid:
-                known.setdefault(mid, []).append(old_id)
+        # A message keeps its id when its folder is indexed again, matched by its Message-ID header. One without
+        # that header keeps it if it is still in the same place and everything else is the same too.
+        known: dict[str | tuple, list[int]] = {}
+        gone = self.db.execute(
+            "DELETE FROM msgs WHERE path=? AND offset>=?"
+            " RETURNING id, offset, length, date_ts, sender, recipients, subject, message_id",
+            (key, start),
+        )
+        for old_id, *rest in sorted(gone.fetchall(), key=lambda r: r[0]):
+            known.setdefault(rest[-1] or tuple(rest), []).append(old_id)
         last_start = start
         if st.st_size:
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
@@ -235,15 +254,15 @@ class Store:
                     e = starts[i + 1] if i + 1 < len(starts) else len(mm)
                     rows.append(_header_row(mm, s, e, key, acct.key, folder))
                     last_start = s
-                ids = [known[r[9]].pop(0) if r and known.get(r[9]) else None for r in rows]
+                ids = [known[k].pop(0) if r and known.get(k := r[9] or r[3:10]) else None for r in rows]
                 self.db.executemany(
                     "INSERT INTO msgs(id, path, account, folder, offset, length, date_ts, sender, recipients,"
-                    " subject, message_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " subject, message_id, status, in_reply_to, refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     [(i, *r) for i, r in zip(ids, rows) if r],
                 )
         self.db.execute(
-            "INSERT OR REPLACE INTO files(path, size, mtime, last_start) VALUES (?,?,?,?)",
-            (key, st.st_size, st.st_mtime, last_start),
+            "INSERT OR REPLACE INTO files(path, size, mtime, last_start, version) VALUES (?,?,?,?,?)",
+            (key, st.st_size, st.st_mtime, last_start, SCHEMA_VERSION),
         )
 
     # -- queries
@@ -260,23 +279,30 @@ class Store:
         since=None,
         before=None,
         unread_only=False,
+        picked=None,
         body=None,
         limit=25,
-        body_scan_limit=3000,
-    ) -> list[dict]:
+    ) -> dict:
+        """Newest matches first: {"messages": [...], "has_more": bool, "truncated": bool}, plus "note" if incomplete.
+
+        has_more: more messages matched than limit. truncated: a body search ran out of time before checking
+        everything, so a message that isn't listed may still match.
+        """
         targets = self.resolve(account, folder)
         if not targets:
-            return []
+            note = "No account or folder matches, so nothing was searched. See list_accounts for the names."
+            return {"messages": [], "has_more": False, "truncated": False, "note": note}
         self.refresh(targets)
         where = [f"path IN ({','.join('?' * len(targets))})", "(status & ?) = 0"]
         args: list = [str(t[2]) for t in targets] + [MOZ_DELETED]
         for col, val in (("sender", sender), ("recipients", recipient), ("subject", subject)):
             if val:
-                where.append(f"{col} LIKE ?")
-                args.append(f"%{val}%")
+                where.append(f"instr(lower({col}), lower(?))")  # not LIKE, where % and _ are wildcards
+                args.append(val)
         if text:
-            where.append("(sender LIKE ? OR recipients LIKE ? OR subject LIKE ?)")
-            args += [f"%{text}%"] * 3
+            cols = ("sender", "recipients", "subject")
+            where.append(f"({' OR '.join(f'instr(lower({c}), lower(?))' for c in cols)})")
+            args += [text] * 3
         if since:
             where.append("date_ts >= ?")
             args.append(_day_ts(since))
@@ -286,39 +312,76 @@ class Store:
         if unread_only:
             where.append("(status & ?) = 0")
             args.append(MOZ_READ)
+        if picked is not None:  # (account, Message-ID without angle brackets) pairs, from live.select
+            where.append(
+                "(account, trim(message_id, '<>')) IN"
+                " (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
+            )
+            args.append(json.dumps(picked))
         sql = (
             "SELECT id, path, offset, length, date_ts, sender, recipients, subject, message_id, account, folder, status"
             f" FROM msgs WHERE {' AND '.join(where)} ORDER BY date_ts DESC"
         )
         with self.lock:
             cur = self.db.execute(sql, args)
-            out, seen, scanned = [], set(), 0
+            if body:  # reading takes a while, so don't keep the index locked for other sessions
+                cur = cur.fetchall()
+            out, seen, misses = [], set(), set()
+            has_more, truncated, unreadable, checked = False, False, 0, None
+            deadline = time.monotonic() + BODY_SECONDS
             for r in cur:
                 mid = r[8] or f"row{r[0]}"
-                if mid in seen:  # Gmail keeps copies in All Mail, Important, etc.
+                # Gmail keeps copies in All Mail, Important, etc. Some senders reuse a Message-ID, so a message
+                # is only skipped without reading it if its length and indexed headers equal those of a miss.
+                if mid in seen or r[3:9] in misses:
                     continue
-                if body:
-                    scanned += 1
-                    if scanned > body_scan_limit:
-                        break
-                    if not _body_matches(r[1], r[2], r[3], body):
+                if body and time.monotonic() > deadline:
+                    truncated = True
+                    break
+                checked = r[4]
+                try:
+                    if body and not _body_matches(r[1], r[2], r[3], body):
+                        misses.add(r[3:9])
                         continue
+                except Exception:
+                    unreadable += 1
+                    continue
+                if len(out) >= limit:
+                    has_more = True
+                    break
                 seen.add(mid)
                 out.append(
                     {
                         "id": r[0],
                         "date": _fmt_ts(r[4]),
-                        "from": r[5],
-                        "to": r[6][:300],
-                        "subject": r[7],
+                        "from": clean(r[5]),
+                        "to": clean(r[6])[:300],
+                        "subject": clean(r[7]),
                         "account": r[9],
                         "folder": r[10],
-                        "unread": not (r[11] & MOZ_READ),
                     }
                 )
-                if len(out) >= limit:
-                    break
-        return out
+                if body and len(out) == limit:
+                    # The list is full: look only briefly for one more match, to know if there are more.
+                    deadline = min(deadline, time.monotonic() + 2)
+        found = {"messages": out, "has_more": has_more, "truncated": truncated}
+        notes = []
+        if has_more or truncated:
+            # Includes the second of the last message checked, as others may share it.
+            resume = datetime.fromtimestamp(checked + 1).astimezone().isoformat()
+            onward = f'search again with before="{resume}", or narrow by sender, folder or date.'
+        if has_more:
+            notes.append(f"More messages match than the limit of {limit}. Raise limit (at most 200), {onward}")
+        if truncated:
+            notes.append(
+                f"Time ran out after checking back to {_fmt_ts(checked)}. Older messages were not checked, so they "
+                f"may match too. To check them, {onward}"
+            )
+        if unreadable:
+            notes.append(f"{unreadable} message(s) could not be read, so their text was not checked.")
+        if notes:
+            found["note"] = " ".join(notes)
+        return found
 
     def raw(self, msg_id: int) -> tuple[bytes, dict]:
         with self.lock:
@@ -332,10 +395,7 @@ class Store:
             data = f.read(r[2])
         if not data.startswith(SEP) or _message_id(data) != r[5]:
             raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again")
-        # Drop the mbox "From - " separator line and un-escape >From lines.
-        data = data.split(b"\n", 1)[1] if b"\n" in data else b""
-        data = re.sub(rb"(?m)^>(>*From )", rb"\1", data)
-        return data, {"account": r[3], "folder": r[4]}
+        return _unwrap(data), {"account": r[3], "folder": r[4]}
 
     def message(self, msg_id: int) -> tuple[EmailMessage, dict]:
         data, meta = self.raw(msg_id)
@@ -349,6 +409,11 @@ def _message_id(data: bytes) -> str:
     """The Message-ID header of a message as stored in the file, separator line included."""
     row = _header_row(data, 0, len(data), "", "", "")
     return row[9] if row else ""
+
+
+def message_ids(header: str) -> list[str]:
+    """The ids in a Message-ID, In-Reply-To or References header, without the spaces and comments around them."""
+    return ["<" + "".join(i.split()) + ">" for i in MESSAGE_ID.findall(header)]
 
 
 def _header_row(mm, s, e, path, account, folder):
@@ -382,6 +447,8 @@ def _header_row(mm, s, e, path, account, folder):
     ts = None
     try:
         ts = int(parsedate_to_datetime(get("Date")).timestamp())
+        if not 0 < ts < MAX_DATE:  # the sender picks this, and an impossible date must not break search
+            raise ValueError("impossible date")
     except Exception:
         try:
             when = sep_line.decode("ascii", "replace")[7:].strip()
@@ -389,73 +456,27 @@ def _header_row(mm, s, e, path, account, folder):
         except Exception:
             ts = 0
     recipients = ", ".join(x for x in (get("To"), get("Cc")) if x)
-    return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), get("Message-ID").strip(), status)
+    mid = get("Message-ID").strip()
+    parents = [" ".join(message_ids(get(name))) for name in ("In-Reply-To", "References")]
+    return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), mid, status, *parents)
+
+
+def _unwrap(data: bytes) -> bytes:
+    """The message itself: without the mbox "From - " separator line, and with >From lines un-escaped."""
+    data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+    return re.sub(rb"\n>(>*From )", rb"\n\1", data)
 
 
 def _body_matches(path, offset, length, needle) -> bool:
+    """Whether needle is in the text get_message shows, ignoring case and line breaks. Raises if it can't be read."""
     with open(path, "rb") as f:
         f.seek(offset)
-        raw = f.read(length)
-    low = raw.lower()
-    nb = needle.lower().encode("utf-8", "ignore")
-    if nb in low:
-        return True
-    if b"base64" not in low and b"quoted-printable" not in low and b"=?" not in low:
-        return False
-    try:
-        msg = _FULL_PARSER.parsebytes(raw.split(b"\n", 1)[-1])
-        return needle.lower() in body_text(msg, 10**7).lower()
-    except Exception:
-        return False
-
-
-class _Text(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.parts, self.skip = [], 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "head"):
-            self.skip += 1
-        elif tag in ("br", "p", "div", "tr", "li", "h1", "h2", "h3", "table"):
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in ("script", "style", "head") and self.skip:
-            self.skip -= 1
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
-
-
-def html_to_text(s: str) -> str:
-    p = _Text()
-    try:
-        p.feed(s)
-    except Exception:
-        return html.unescape(re.sub(r"<[^>]+>", " ", s))
-    text = "".join(p.parts)
-    text = re.sub(r"[ \t ]+", " ", text)
-    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
-
-
-def body_text(msg: EmailMessage, max_chars: int) -> str:
-    part = None
-    try:
-        part = msg.get_body(preferencelist=("plain", "html"))
-    except Exception:
-        pass
-    if part is None:
-        return ""
-    try:
-        content = part.get_content()
-    except Exception:
-        payload = part.get_payload(decode=True) or b""
-        content = payload.decode(part.get_content_charset() or "utf-8", "replace")
-    if part.get_content_type() == "text/html":
-        content = html_to_text(content)
-    return content[:max_chars]
+        data = f.read(length)
+    if not data.startswith(SEP):
+        raise ValueError("the folder changed during the search")
+    text = " ".join(body_text(_FULL_PARSER.parsebytes(_unwrap(data)), sys.maxsize).lower().split())
+    needle = " ".join(needle.lower().split())
+    return needle in text or needle in without_targets(text)
 
 
 def attachments(msg: EmailMessage) -> list[dict]:
