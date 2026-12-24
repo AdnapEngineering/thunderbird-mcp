@@ -84,9 +84,6 @@ def _hides(tag: str, css: dict[str, str]) -> bool:
     """Whether an element hides everything in it, whatever the elements inside say."""
     if tag in _NEVER_SHOWN or css.get("display") == "none" or css.get("visibility") in ("hidden", "collapse"):
         return True
-    # Only Outlook obeys mso-hide. Newsletters put it on buttons that every other program shows.
-    if css.get("mso-hide") == "all" and tag != "a":
-        return True
     if _px(css.get("opacity"), 0.01) < 0.05:
         return True
     moves = ["text-indent", "margin-left", "margin-top"]
@@ -244,6 +241,11 @@ class _Text(HTMLParser):
         return short.end() if short else super().parse_comment(i, report)
 
 
+def without_targets(text: str) -> str:
+    """The text without the link targets html_to_text adds, so a phrase with a link in it can be found."""
+    return re.sub(r" <(?:https?|mailto):[^<>\s]*>", "", text, flags=re.I)
+
+
 def html_to_text(s: str) -> str:
     p = _Text()
     try:
@@ -269,6 +271,9 @@ def body_text(msg: EmailMessage, max_chars: int) -> str:
         content = part.get_content()
     except Exception:
         payload = part.get_payload(decode=True) or b""
-        content = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        try:
+            content = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        except LookupError:  # a character set Python doesn't know
+            content = payload.decode("utf-8", "replace")
     content = html_to_text(content) if part.get_content_type() == "text/html" else clean(content)
     return content[:max_chars]

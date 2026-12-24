@@ -24,7 +24,7 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from .text import body_text, clean
+from .text import body_text, clean, without_targets
 
 HOME = Path.home()
 PROFILE_ROOTS = [
@@ -43,6 +43,7 @@ HEADER_END = re.compile(rb"\r?\n\r?\n")
 MESSAGE_ID = re.compile(r"<([^<>]+)>")
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
+MAX_DATE = 250_000_000_000  # in the year 9892; Python stops at 9999
 BODY_SECONDS = 20  # how long one search may spend reading messages for `body`
 
 _HEADER_PARSER = email.parser.BytesHeaderParser(policy=email.policy.default)
@@ -446,6 +447,8 @@ def _header_row(mm, s, e, path, account, folder):
     ts = None
     try:
         ts = int(parsedate_to_datetime(get("Date")).timestamp())
+        if not 0 < ts < MAX_DATE:  # the sender picks this, and an impossible date must not break search
+            raise ValueError("impossible date")
     except Exception:
         try:
             when = sep_line.decode("ascii", "replace")[7:].strip()
@@ -471,8 +474,9 @@ def _body_matches(path, offset, length, needle) -> bool:
         data = f.read(length)
     if not data.startswith(SEP):
         raise ValueError("the folder changed during the search")
-    text = body_text(_FULL_PARSER.parsebytes(_unwrap(data)), sys.maxsize)
-    return " ".join(needle.lower().split()) in " ".join(text.lower().split())
+    text = " ".join(body_text(_FULL_PARSER.parsebytes(_unwrap(data)), sys.maxsize).lower().split())
+    needle = " ".join(needle.lower().split())
+    return needle in text or needle in without_targets(text)
 
 
 def attachments(msg: EmailMessage) -> list[dict]:

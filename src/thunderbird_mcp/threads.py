@@ -9,6 +9,7 @@ import sqlite3
 from collections import defaultdict
 
 from .store import MOZ_DELETED, Store, _fmt_ts, message_ids
+from .text import clean
 
 # The most messages to list. It is also the most that may refer to one message before that stops counting as a
 # link: some mailing lists and notification systems put the same made-up reference in thousands of messages.
@@ -106,9 +107,9 @@ def _summary(r: sqlite3.Row, asked: str) -> dict:
     out = {
         "id": r["id"],
         "date": _fmt_ts(r["date_ts"]),
-        "from": r["sender"],
-        "to": r["recipients"][:300],
-        "subject": r["subject"],
+        "from": clean(r["sender"]),
+        "to": clean(r["recipients"])[:300],
+        "subject": clean(r["subject"]),
         "account": r["account"],
         "folder": r["folder"],
     }

@@ -12,6 +12,7 @@ from email.parser import BytesHeaderParser
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .store import MOZ_DELETED, Store, _fmt_ts
+from .text import clean
 
 NEWEST = 20  # messages to look at per sender and account
 MAX_LINKS = 5
@@ -56,7 +57,7 @@ def find(store: Store, senders: list[str], account: str | None = None) -> dict:
             if address in mail:
                 newest = mail[address].setdefault(logins[path], {})
                 if len(newest) < NEWEST:  # by Message-ID, because Gmail keeps copies in several folders
-                    about = {"id": id, "date": _fmt_ts(ts), "subject": subject, "folder": folder}
+                    about = {"id": id, "date": _fmt_ts(ts), "subject": clean(subject), "folder": folder}
                     newest.setdefault(mid or f"row{id}", about)
     out = []
     for sender, accounts in mail.items():

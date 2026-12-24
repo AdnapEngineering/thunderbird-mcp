@@ -48,7 +48,6 @@ class HiddenElementTest(unittest.TestCase):
             "font-size:1%",
             "font:0/0 a",
             "font: bold 1px/1 Arial, sans-serif",
-            "mso-hide:all",
             "max-height:0;overflow:hidden",
             "height:0px; overflow: hidden",
             "width:0;overflow:hidden",
