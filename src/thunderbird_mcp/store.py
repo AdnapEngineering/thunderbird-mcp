@@ -37,6 +37,7 @@ SKIP_SUFFIXES = {".msf", ".dat", ".json", ".html", ".sqlite", ".mozmsgs", ".tmp"
 SEP = b"From - "  # starts every message in an mbox file, at the beginning of a line
 NEXT_SEP = re.compile(rb"\nFrom - ")
 HEADER_END = re.compile(rb"\r?\n\r?\n")
+MESSAGE_ID = re.compile(r"<([^<>]+)>")
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
 
@@ -139,13 +140,16 @@ def _looks_like_mbox(p: Path) -> bool:
 
 # Scripts outside this repo read msgs directly, so add columns but don't rename or drop them.
 # AUTOINCREMENT: the id of a deleted message is never given to another one.
-SCHEMA_VERSION = 1
+# files.version: the version that read the folder. Older sessions leave it NULL, and in_reply_to and refs too.
+SCHEMA_VERSION = 2
 SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER)",
+    "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, last_start INTEGER,"
+    " version INTEGER)",
     """CREATE TABLE IF NOT EXISTS msgs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, account TEXT, folder TEXT,
   offset INTEGER, length INTEGER, date_ts INTEGER,
-  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER)""",
+  sender TEXT, recipients TEXT, subject TEXT, message_id TEXT, status INTEGER,
+  in_reply_to TEXT, refs TEXT)""",
     "CREATE INDEX IF NOT EXISTS msgs_path ON msgs(path, offset)",
     "CREATE INDEX IF NOT EXISTS msgs_date ON msgs(date_ts)",
 )
@@ -163,13 +167,17 @@ def _prepare(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE msgs RENAME TO msgs_v0")
             db.execute("DROP INDEX IF EXISTS msgs_path")
             db.execute("DROP INDEX IF EXISTS msgs_date")
+        elif version == 1:
+            db.execute("ALTER TABLE msgs ADD COLUMN in_reply_to TEXT")
+            db.execute("ALTER TABLE msgs ADD COLUMN refs TEXT")
+        # Start with no folder marked as read, so each is read again once. That fills the new columns, and brings
+        # back the messages that sessions older than version 1 lost each time a folder grew.
+        db.execute("DROP TABLE IF EXISTS files")
         for statement in SCHEMA:
             db.execute(statement)
         if old:
-            db.execute("INSERT INTO msgs SELECT * FROM msgs_v0")
+            db.execute("INSERT INTO msgs SELECT *, NULL, NULL FROM msgs_v0")
             db.execute("DROP TABLE msgs_v0")
-            # Older versions lost a message each time a folder grew, so read every folder again.
-            db.execute("DELETE FROM files")
         db.execute(f"PRAGMA user_version = {max(version, SCHEMA_VERSION)}")
 
 
@@ -203,12 +211,14 @@ class Store:
         with self.lock:
             for acct, folder, path in targets:
                 self._refresh_file(acct, folder, path)
-            self.db.commit()
+                self.db.commit()  # after each folder, so other sessions don't wait for all of them
 
     def _refresh_file(self, acct: Account, folder: str, path: Path) -> None:
         st = path.stat()
         key = str(path)
-        row = self.db.execute("SELECT size, mtime, last_start FROM files WHERE path=?", (key,)).fetchone()
+        row = self.db.execute(
+            "SELECT size, mtime, last_start FROM files WHERE path=? AND version>=?", (key, SCHEMA_VERSION)
+        ).fetchone()
         if row and row[0] == st.st_size and row[1] == st.st_mtime:
             return
         start = 0
@@ -218,12 +228,16 @@ class Store:
                 f.seek(row[2])
                 if f.read(len(SEP)) == SEP:
                     start = row[2]
-        # A message keeps its id when its folder is indexed again, matched by its Message-ID header.
-        known: dict[str, list[int]] = {}
-        gone = self.db.execute("DELETE FROM msgs WHERE path=? AND offset>=? RETURNING id, message_id", (key, start))
-        for old_id, mid in sorted(gone.fetchall()):
-            if mid:
-                known.setdefault(mid, []).append(old_id)
+        # A message keeps its id when its folder is indexed again, matched by its Message-ID header. One without
+        # that header keeps it if it is still in the same place and everything else is the same too.
+        known: dict[str | tuple, list[int]] = {}
+        gone = self.db.execute(
+            "DELETE FROM msgs WHERE path=? AND offset>=?"
+            " RETURNING id, offset, length, date_ts, sender, recipients, subject, message_id",
+            (key, start),
+        )
+        for old_id, *rest in sorted(gone.fetchall(), key=lambda r: r[0]):
+            known.setdefault(rest[-1] or tuple(rest), []).append(old_id)
         last_start = start
         if st.st_size:
             with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
@@ -235,15 +249,15 @@ class Store:
                     e = starts[i + 1] if i + 1 < len(starts) else len(mm)
                     rows.append(_header_row(mm, s, e, key, acct.key, folder))
                     last_start = s
-                ids = [known[r[9]].pop(0) if r and known.get(r[9]) else None for r in rows]
+                ids = [known[k].pop(0) if r and known.get(k := r[9] or r[3:10]) else None for r in rows]
                 self.db.executemany(
                     "INSERT INTO msgs(id, path, account, folder, offset, length, date_ts, sender, recipients,"
-                    " subject, message_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " subject, message_id, status, in_reply_to, refs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     [(i, *r) for i, r in zip(ids, rows) if r],
                 )
         self.db.execute(
-            "INSERT OR REPLACE INTO files(path, size, mtime, last_start) VALUES (?,?,?,?)",
-            (key, st.st_size, st.st_mtime, last_start),
+            "INSERT OR REPLACE INTO files(path, size, mtime, last_start, version) VALUES (?,?,?,?,?)",
+            (key, st.st_size, st.st_mtime, last_start, SCHEMA_VERSION),
         )
 
     # -- queries
@@ -351,6 +365,11 @@ def _message_id(data: bytes) -> str:
     return row[9] if row else ""
 
 
+def message_ids(header: str) -> list[str]:
+    """The ids in a Message-ID, In-Reply-To or References header, without the spaces and comments around them."""
+    return ["<" + "".join(i.split()) + ">" for i in MESSAGE_ID.findall(header)]
+
+
 def _header_row(mm, s, e, path, account, folder):
     chunk = mm[s : min(e, s + 65536)]
     first_nl = chunk.find(b"\n")
@@ -389,7 +408,9 @@ def _header_row(mm, s, e, path, account, folder):
         except Exception:
             ts = 0
     recipients = ", ".join(x for x in (get("To"), get("Cc")) if x)
-    return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), get("Message-ID").strip(), status)
+    mid = get("Message-ID").strip()
+    parents = [" ".join(message_ids(get(name))) for name in ("In-Reply-To", "References")]
+    return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), mid, status, *parents)
 
 
 def _body_matches(path, offset, length, needle) -> bool:

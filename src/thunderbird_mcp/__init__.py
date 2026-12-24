@@ -7,7 +7,7 @@ import sys
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bridge, downloads, unsubscribe
+from . import bridge, downloads, threads, unsubscribe
 from .store import Store, attachments, body_text, list_folders
 
 mcp = MCPServer(
@@ -113,6 +113,18 @@ def _untrusted(text: str) -> str:
         return text
     mark = f"untrusted email text {secrets.token_hex(4)}"
     return f"<<{mark}>>\n{text.strip()}\n<<end of {mark}>>"
+
+
+@mcp.tool()
+def get_thread(id: int) -> dict:
+    """List the whole conversation around one message, oldest first, from every folder including Sent.
+
+    id: from search_messages. Returns {"messages": [...], "missing": n, "truncated": bool} and sometimes "note".
+    Messages have the fields search_messages gives, no bodies: open the ones you need with get_message. The one
+    you asked for has "asked_for": true. missing: messages it refers to that aren't in the local mail.
+    truncated: some were left out; note says why. Follows reply headers only, never matching subjects.
+    """
+    return threads.find(store(), id)
 
 
 @mcp.tool()
