@@ -15,7 +15,9 @@ import mmap
 import os
 import re
 import sqlite3
+import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
@@ -40,6 +42,7 @@ HEADER_END = re.compile(rb"\r?\n\r?\n")
 MESSAGE_ID = re.compile(r"<([^<>]+)>")
 MOZ_DELETED = 0x0008
 MOZ_READ = 0x0001
+BODY_SECONDS = 20  # how long one search may spend reading messages for `body`
 
 _HEADER_PARSER = email.parser.BytesHeaderParser(policy=email.policy.default)
 _FULL_PARSER = email.parser.BytesParser(policy=email.policy.default)
@@ -276,21 +279,27 @@ class Store:
         unread_only=False,
         body=None,
         limit=25,
-        body_scan_limit=3000,
-    ) -> list[dict]:
+    ) -> dict:
+        """Newest matches first: {"messages": [...], "has_more": bool, "truncated": bool}, plus "note" if incomplete.
+
+        has_more: more messages matched than limit. truncated: a body search ran out of time before checking
+        everything, so a message that isn't listed may still match.
+        """
         targets = self.resolve(account, folder)
         if not targets:
-            return []
+            note = "No account or folder matches, so nothing was searched. See list_accounts for the names."
+            return {"messages": [], "has_more": False, "truncated": False, "note": note}
         self.refresh(targets)
         where = [f"path IN ({','.join('?' * len(targets))})", "(status & ?) = 0"]
         args: list = [str(t[2]) for t in targets] + [MOZ_DELETED]
         for col, val in (("sender", sender), ("recipients", recipient), ("subject", subject)):
             if val:
-                where.append(f"{col} LIKE ?")
-                args.append(f"%{val}%")
+                where.append(f"instr(lower({col}), lower(?))")  # not LIKE, where % and _ are wildcards
+                args.append(val)
         if text:
-            where.append("(sender LIKE ? OR recipients LIKE ? OR subject LIKE ?)")
-            args += [f"%{text}%"] * 3
+            cols = ("sender", "recipients", "subject")
+            where.append(f"({' OR '.join(f'instr(lower({c}), lower(?))' for c in cols)})")
+            args += [text] * 3
         if since:
             where.append("date_ts >= ?")
             args.append(_day_ts(since))
@@ -306,17 +315,31 @@ class Store:
         )
         with self.lock:
             cur = self.db.execute(sql, args)
-            out, seen, scanned = [], set(), 0
+            if body:  # reading takes a while, so don't keep the index locked for other sessions
+                cur = cur.fetchall()
+            out, seen, misses = [], set(), set()
+            has_more, truncated, unreadable, checked = False, False, 0, None
+            deadline = time.monotonic() + BODY_SECONDS
             for r in cur:
                 mid = r[8] or f"row{r[0]}"
-                if mid in seen:  # Gmail keeps copies in All Mail, Important, etc.
+                # Gmail keeps copies in All Mail, Important, etc. Some senders reuse a Message-ID, so a message
+                # is only skipped without reading it if its length and indexed headers equal those of a miss.
+                if mid in seen or r[3:9] in misses:
                     continue
-                if body:
-                    scanned += 1
-                    if scanned > body_scan_limit:
-                        break
-                    if not _body_matches(r[1], r[2], r[3], body):
+                if body and time.monotonic() > deadline:
+                    truncated = True
+                    break
+                checked = r[4]
+                try:
+                    if body and not _body_matches(r[1], r[2], r[3], body):
+                        misses.add(r[3:9])
                         continue
+                except Exception:
+                    unreadable += 1
+                    continue
+                if len(out) >= limit:
+                    has_more = True
+                    break
                 seen.add(mid)
                 out.append(
                     {
@@ -330,9 +353,27 @@ class Store:
                         "unread": not (r[11] & MOZ_READ),
                     }
                 )
-                if len(out) >= limit:
-                    break
-        return out
+                if body and len(out) == limit:
+                    # The list is full: look only briefly for one more match, to know if there are more.
+                    deadline = min(deadline, time.monotonic() + 2)
+        found = {"messages": out, "has_more": has_more, "truncated": truncated}
+        notes = []
+        if has_more or truncated:
+            # Includes the second of the last message checked, as others may share it.
+            resume = datetime.fromtimestamp(checked + 1).astimezone().isoformat()
+            onward = f'search again with before="{resume}", or narrow by sender, folder or date.'
+        if has_more:
+            notes.append(f"More messages match than the limit of {limit}. Raise limit (at most 200), {onward}")
+        if truncated:
+            notes.append(
+                f"Time ran out after checking back to {_fmt_ts(checked)}. Older messages were not checked, so they "
+                f"may match too. To check them, {onward}"
+            )
+        if unreadable:
+            notes.append(f"{unreadable} message(s) could not be read, so their text was not checked.")
+        if notes:
+            found["note"] = " ".join(notes)
+        return found
 
     def raw(self, msg_id: int) -> tuple[bytes, dict]:
         with self.lock:
@@ -346,10 +387,7 @@ class Store:
             data = f.read(r[2])
         if not data.startswith(SEP) or _message_id(data) != r[5]:
             raise KeyError(f"Message {msg_id} moved (folder was compacted); run the search again")
-        # Drop the mbox "From - " separator line and un-escape >From lines.
-        data = data.split(b"\n", 1)[1] if b"\n" in data else b""
-        data = re.sub(rb"(?m)^>(>*From )", rb"\1", data)
-        return data, {"account": r[3], "folder": r[4]}
+        return _unwrap(data), {"account": r[3], "folder": r[4]}
 
     def message(self, msg_id: int) -> tuple[EmailMessage, dict]:
         data, meta = self.raw(msg_id)
@@ -413,21 +451,21 @@ def _header_row(mm, s, e, path, account, folder):
     return (path, account, folder, s, e - s, ts, get("From"), recipients, get("Subject"), mid, status, *parents)
 
 
+def _unwrap(data: bytes) -> bytes:
+    """The message itself: without the mbox "From - " separator line, and with >From lines un-escaped."""
+    data = data.split(b"\n", 1)[1] if b"\n" in data else b""
+    return re.sub(rb"\n>(>*From )", rb"\n\1", data)
+
+
 def _body_matches(path, offset, length, needle) -> bool:
+    """Whether needle is in the text get_message shows, ignoring case and line breaks. Raises if it can't be read."""
     with open(path, "rb") as f:
         f.seek(offset)
-        raw = f.read(length)
-    low = raw.lower()
-    nb = needle.lower().encode("utf-8", "ignore")
-    if nb in low:
-        return True
-    if b"base64" not in low and b"quoted-printable" not in low and b"=?" not in low:
-        return False
-    try:
-        msg = _FULL_PARSER.parsebytes(raw.split(b"\n", 1)[-1])
-        return needle.lower() in body_text(msg, 10**7).lower()
-    except Exception:
-        return False
+        data = f.read(length)
+    if not data.startswith(SEP):
+        raise ValueError("the folder changed during the search")
+    text = body_text(_FULL_PARSER.parsebytes(_unwrap(data)), sys.maxsize)
+    return " ".join(needle.lower().split()) in " ".join(text.lower().split())
 
 
 class _Text(HTMLParser):
