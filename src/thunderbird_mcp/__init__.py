@@ -64,7 +64,7 @@ def search_messages(
     before: str | None = None,
     unread_only: bool = False,
     limit: int = 25,
-) -> list[dict]:
+) -> dict:
     """Search mail, newest first. All filters are optional, case-insensitive substrings, combined with AND.
 
     query: matches sender, recipients or subject. sender/recipient/subject: match that header only.
@@ -72,8 +72,9 @@ def search_messages(
     account: e.g. "zoho", "yahoo", "gmail", or a login address. folder: e.g. "INBOX", "Sent", "[Gmail]/All Mail".
     since/before: dates as YYYY-MM-DD (since inclusive, before exclusive).
     With no filters, returns the newest messages across every account and folder.
+    Returns {"messages": [...]}.
     """
-    return store().search(
+    found = store().search(
         account=account,
         folder=folder,
         text=query,
@@ -86,6 +87,7 @@ def search_messages(
         body=body,
         limit=max(1, min(limit, 200)),
     )
+    return {"messages": found}
 
 
 @mcp.tool()
