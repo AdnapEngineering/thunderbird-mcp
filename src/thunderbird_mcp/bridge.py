@@ -9,6 +9,7 @@ import time
 from collections import Counter
 
 from .host import REPLY_TIMEOUT, socket_path
+from .text import clean
 
 PREVIEW_TTL = 15 * 60
 MAX_MESSAGES = 500
@@ -50,7 +51,8 @@ def preview(senders: list[str], account=None, since=None, before=None) -> dict:
     if not senders or bad:
         raise ValueError(f"senders must be full email addresses like news@example.com (got {bad or senders})")
     found = call("find", senders=senders, account=account, since=since, before=before, limit=MAX_MESSAGES)
-    messages = found["messages"]
+    # Only what is shown is cleaned. The add-on checks the message id and address again, so those stay exact.
+    messages = [{**m, "from": clean(m["from"]), "subject": clean(m["subject"])} for m in found["messages"]]
     out = {
         "count": len(messages),
         "by_sender": dict(Counter(f"{m['address']} in {m['account']}" for m in messages)),
