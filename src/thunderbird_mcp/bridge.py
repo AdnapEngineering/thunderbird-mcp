@@ -19,9 +19,9 @@ class BridgeError(RuntimeError):
     pass
 
 
-def call(cmd: str, **args):
+def call(cmd: str, *, timeout: float = REPLY_TIMEOUT + 10, **args):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(REPLY_TIMEOUT + 10)
+        s.settimeout(timeout)
         try:
             s.connect(str(socket_path()))
         except OSError as e:
@@ -29,8 +29,13 @@ def call(cmd: str, **args):
                 "Can't reach the Thunderbird add-on. Thunderbird must be running with the "
                 "'Thunderbird MCP Bridge' add-on enabled (setup: README.md)."
             ) from e
-        s.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
-        line = s.makefile("rb").readline()
+        try:
+            s.sendall(json.dumps({"cmd": cmd, "args": args}).encode() + b"\n")
+            line = s.makefile("rb").readline()
+        except TimeoutError as e:
+            raise BridgeError(f"Thunderbird did not answer within {timeout} seconds") from e
+        except OSError:
+            line = b""
     if not line:
         raise BridgeError("Thunderbird closed the connection before answering; check the mailbox before retrying")
     reply = json.loads(line)

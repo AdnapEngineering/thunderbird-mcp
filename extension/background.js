@@ -1,7 +1,8 @@
 "use strict";
 // Answers requests from the native host (src/thunderbird_mcp/host.py).
-// Commands: ping, find, trash. Moving to Trash is the only write, and the manifest
-// deliberately leaves out "messagesDelete", so permanent deletion is impossible here.
+// Commands: ping, find, trash, status, select. Moving to Trash is the only write, and the manifest
+// deliberately leaves out "messagesDelete", so permanent deletion is impossible here. It leaves out
+// "messagesUpdate" too: status and select read tags, stars and read state, and can't change them.
 
 const HOST = "thunderbird_mcp";
 const SKIP_FOLDERS = ["trash", "drafts", "templates", "outbox", "sent"];
@@ -140,12 +141,105 @@ async function trash({ messages }) {
   return { moved, failed };
 }
 
+// Every copy in one account that matches, from its real folders. Saved searches are left out, because they
+// repeat messages, even from other accounts. Large pages: Thunderbird pauses after each one.
+async function copiesIn(account, filter) {
+  const folderId = (await accountFolders(account)).map((f) => f.id);
+  const copies = [];
+  if (!folderId.length) return copies;
+  for await (const m of queryAll({ folderId, messagesPerPage: 1000, ...filter })) {
+    copies.push({
+      account,
+      headerMessageId: bareId(m.headerMessageId),
+      date: new Date(m.date),
+      use: m.folder.specialUse || [],
+      read: m.read,
+      starred: m.flagged,
+      tags: m.tags,
+    });
+  }
+  return copies;
+}
+
+// The state of each wanted message. When it has several copies (Gmail: Inbox, All Mail, labels), one copy speaks
+// for it, chosen as for Trash: the Inbox if it is there, All Mail last. The copies can disagree, because
+// Thunderbird updates a folder only when it syncs that folder, and it syncs the Inbox most often. Merging them
+// ("read if any copy is read") would undo a message just marked unread, or bring back a tag just removed.
+async function statesIn(account, wanted, filter) {
+  return dedupeGmail((await copiesIn(account, filter)).filter((c) => wanted.has(c.headerMessageId)));
+}
+
+// since and before are in epoch seconds here, and both are included.
+function dateRange(since, before) {
+  const range = {};
+  if (since != null) range.fromDate = new Date(since * 1000);
+  if (before != null) range.toDate = new Date(before * 1000);
+  return range;
+}
+
+async function accountIds(wanted) {
+  const ids = (await browser.accounts.list(false)).map((a) => a.id);
+  return wanted ? ids.filter((id) => wanted.includes(id)) : ids;
+}
+
+// Thunderbird has no quick lookup by Message-ID: each one would mean reading through every folder. So this goes
+// through the folders once for all of them. The dates of the oldest and newest message keep that short.
+async function status({ ids, accounts, since, before }) {
+  if (!Array.isArray(ids)) throw new Error("status needs a list of Message-IDs");
+  const wanted = new Set(ids.map(bareId));
+  const names = new Map((await browser.messages.tags.list()).map((t) => [t.key, t.tag]));
+  const messages = [];
+  for (const id of await accountIds(accounts)) {
+    for (const s of await statesIn(id, wanted, dateRange(since, before))) {
+      const { account, headerMessageId, read, starred } = s;
+      messages.push({ account, headerMessageId, read, starred, tags: s.tags.map((key) => names.get(key) || key) });
+    }
+  }
+  return { messages };
+}
+
+// People see the name of a tag and not its key, so a match on the name counts first.
+async function tagKeys(wanted) {
+  const tags = await browser.messages.tags.list();
+  const want = wanted.trim().toLowerCase();
+  const named = tags.filter((t) => t.tag.toLowerCase() === want);
+  const found = named.length ? named : tags.filter((t) => t.key.toLowerCase() === want);
+  if (!found.length) {
+    throw new Error(`No tag called "${wanted}". Tags in Thunderbird: ${tags.map((t) => t.tag).join(", ")}`);
+  }
+  return found.map((t) => t.key);
+}
+
+async function select({ tag, unread, starred, accounts, since, before, limit }) {
+  const filter = dateRange(since, before);
+  const keys = tag ? await tagKeys(tag) : null;
+  if (keys) filter.tags = { mode: "any", tags: Object.fromEntries(keys.map((key) => [key, true])) };
+  if (unread) filter.unread = true;
+  if (starred) filter.flagged = true;
+  const all = [];
+  for (const id of await accountIds(accounts)) {
+    const found = (await copiesIn(id, filter)).sort((a, b) => a.date - b.date);
+    if (!found.length) continue;
+    // The copy that matched may not be the one that speaks for the message, so look at the other copies too.
+    const wanted = new Set(found.map((c) => c.headerMessageId));
+    const states = await statesIn(id, wanted, { fromDate: found[0].date, toDate: found.at(-1).date });
+    all.push(...states.filter((s) =>
+      (!keys || s.tags.some((key) => keys.includes(key))) && (!unread || !s.read) && (!starred || s.starred)
+    ));
+  }
+  all.sort((a, b) => b.date - a.date);
+  return {
+    total: all.length,
+    messages: all.slice(0, limit || 500).map(({ account, headerMessageId }) => ({ account, headerMessageId })),
+  };
+}
+
 async function ping() {
   const accounts = await browser.accounts.list(false);
   return { version: browser.runtime.getManifest().version, accounts: accounts.map((a) => a.name) };
 }
 
-const COMMANDS = { ping, find, trash };
+const COMMANDS = { ping, find, trash, status, select };
 
 async function onRequest(p, { id, cmd, args }) {
   try {
@@ -170,4 +264,4 @@ function connect() {
 }
 
 if (typeof module === "undefined") connect();
-else module.exports = { find, trash, ping, addressOf };
+else module.exports = { find, trash, ping, addressOf, COMMANDS, onRequest };

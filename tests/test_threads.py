@@ -17,6 +17,10 @@ def reply(subject, *parents, **headers):
 
 
 class ThreadCase(ProfileTest):
+    def setUp(self):
+        super().setUp()
+        self.without_live_state()
+
     def thread(self, subject, folder=None):
         found = server.search_messages(subject=subject, folder=folder, limit=200)["messages"]
         return server.get_thread(next(m["id"] for m in found if m["subject"] == subject))

@@ -8,7 +8,7 @@ from __future__ import annotations
 import sqlite3
 from collections import defaultdict
 
-from .store import MOZ_DELETED, MOZ_READ, Store, _fmt_ts, message_ids
+from .store import MOZ_DELETED, Store, _fmt_ts, message_ids
 
 # The most messages to list. It is also the most that may refer to one message before that stops counting as a
 # link: some mailing lists and notification systems put the same made-up reference in thousands of messages.
@@ -102,7 +102,7 @@ def _name(r: sqlite3.Row) -> str:
 
 
 def _summary(r: sqlite3.Row, asked: str) -> dict:
-    """The same fields as in search_messages."""
+    """The same fields as in search_messages, except read, starred and tags, which the tool adds."""
     out = {
         "id": r["id"],
         "date": _fmt_ts(r["date_ts"]),
@@ -111,6 +111,5 @@ def _summary(r: sqlite3.Row, asked: str) -> dict:
         "subject": r["subject"],
         "account": r["account"],
         "folder": r["folder"],
-        "unread": not (r["status"] & MOZ_READ),
     }
     return out | ({"asked_for": True} if _name(r) == asked else {})

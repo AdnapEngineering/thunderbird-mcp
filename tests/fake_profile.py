@@ -67,8 +67,16 @@ class ProfileTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         os.environ.pop("THUNDERBIRD_MCP_ATTACHMENTS", None)
+        # Nothing listens here, as when Thunderbird is closed. Without it, searches would ask the real Thunderbird.
+        os.environ["THUNDERBIRD_MCP_SOCKET"] = str(self.tmp / "tb.sock")
         self.addCleanup(lambda: thunderbird_mcp._store and thunderbird_mcp._store.db.close())
         self._mtime = 1_800_000_000
+
+    def without_live_state(self):
+        """For tests about something else: act as if Thunderbird had nothing to add, so there is no note about it."""
+        patch = mock.patch.object(thunderbird_mcp.live, "add_state", return_value=None)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def write_folder(self, name, *messages):
         """Replace a folder's file, as Thunderbird does when it compacts. Always looks changed to the index."""

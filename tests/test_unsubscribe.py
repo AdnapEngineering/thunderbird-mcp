@@ -128,6 +128,7 @@ class LinksTest(ProfileTest):
 
     def setUp(self):
         super().setUp()
+        self.without_live_state()
         patch = mock.patch.object(socket, "socket", side_effect=AssertionError("nothing may be opened"))
         patch.start()
         self.addCleanup(patch.stop)

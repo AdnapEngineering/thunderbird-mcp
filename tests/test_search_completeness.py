@@ -20,6 +20,10 @@ def before_in(found):
 
 
 class LimitTest(ProfileTest):
+    def setUp(self):
+        super().setUp()
+        self.without_live_state()
+
     def test_says_when_more_matched_than_the_limit(self):
         self.write_folder("INBOX", *(message(f"m{i}", minute=i) for i in range(5)))
         found = server.search_messages(limit=2)

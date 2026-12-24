@@ -7,7 +7,7 @@ import sys
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bridge, downloads, threads, unsubscribe
+from . import bridge, downloads, live, threads, unsubscribe
 from .store import Store, attachments, body_text, list_folders
 
 mcp = MCPServer(
@@ -63,6 +63,8 @@ def search_messages(
     since: str | None = None,
     before: str | None = None,
     unread_only: bool = False,
+    starred_only: bool = False,
+    tag: str | None = None,
     limit: int = 25,
 ) -> dict:
     """Search mail, newest first. All filters are optional, case-insensitive substrings, combined with AND.
@@ -72,11 +74,18 @@ def search_messages(
     filters).
     account: e.g. "zoho", "yahoo", "gmail", or a login address. folder: e.g. "INBOX", "Sent", "[Gmail]/All Mail".
     since/before: dates as YYYY-MM-DD, or full ISO times (since inclusive, before exclusive).
+    tag: a tag in Thunderbird, by its whole name. tag and starred_only only work while Thunderbird is running.
     With no filters, returns the newest messages across every account and folder.
     Returns {"messages": [...], "has_more": bool, "truncated": bool}. has_more: more matched than limit.
-    truncated: not everything was checked, so don't report "not found". "note" says what is missing and how to go on.
+    truncated: not everything was checked, so don't report "not found". read, starred and tags come live from
+    Thunderbird. "note" says what is missing and how to go on.
     """
-    found = store().search(
+    s = store()
+    picked, note = live.select(
+        s, tag=tag, starred=starred_only, unread=unread_only, account=account, folder=folder, since=since, before=before
+    )
+    from_files = unread_only and picked is None  # Thunderbird couldn't say, and the note explains it
+    found = s.search(
         account=account,
         folder=folder,
         text=query,
@@ -85,10 +94,16 @@ def search_messages(
         subject=subject,
         since=since,
         before=before,
-        unread_only=unread_only,
+        unread_only=from_files,
+        picked=picked,
         body=body,
         limit=max(1, min(limit, 200)),
     )
+    if picked is not None and note:  # Thunderbird found more than it could pass on
+        found["truncated"] = True
+    notes = [note, found.get("note"), None if from_files else live.add_state(s, found["messages"])]
+    if any(notes):
+        found["note"] = " ".join(n for n in notes if n)
     return found
 
 
@@ -131,7 +146,10 @@ def get_thread(id: int) -> dict:
     you asked for has "asked_for": true. missing: messages it refers to that aren't in the local mail.
     truncated: some were left out; note says why. Follows reply headers only, never matching subjects.
     """
-    return threads.find(store(), id)
+    found = threads.find(store(), id)
+    if note := live.add_state(store(), found["messages"]):
+        found["note"] = f"{found['note']} {note}" if "note" in found else note
+    return found
 
 
 @mcp.tool()
