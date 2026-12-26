@@ -11,8 +11,8 @@ from email.header import decode_header
 from email.parser import BytesHeaderParser
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from .store import MOZ_DELETED, Store, _fmt_ts
-from .text import clean
+from .store import MOZ_DELETED, Store, _fmt_ts, not_read
+from .text import short
 
 NEWEST = 20  # messages to look at per sender and account
 MAX_LINKS = 5
@@ -43,7 +43,7 @@ def find(store: Store, senders: list[str], account: str | None = None) -> dict:
     targets = store.resolve(account, None)
     if account and not targets:
         raise ValueError(f"No account matches {account!r}")
-    store.refresh(targets)
+    failed = store.refresh(targets)
     logins = {str(path): acct.label for acct, _, path in targets}
     mail: dict[str, dict[str, dict]] = {s: {} for s in senders}  # sender -> account -> newest messages
     with store.lock:
@@ -56,16 +56,16 @@ def find(store: Store, senders: list[str], account: str | None = None) -> dict:
             address = address_of(sender)
             if address in mail:
                 newest = mail[address].setdefault(logins[path], {})
-                if len(newest) < NEWEST:  # by Message-ID, because Gmail keeps copies in several folders
-                    about = {"id": id, "date": _fmt_ts(ts), "subject": clean(subject), "folder": folder}
-                    newest.setdefault(mid or f"row{id}", about)
+                if len(newest) < NEWEST:  # counts copies once, because Gmail keeps them in several folders
+                    about = {"id": id, "date": _fmt_ts(ts), "subject": short(subject), "folder": folder}
+                    newest.setdefault((mid, ts, subject) if mid else id, about)
     out = []
     for sender, accounts in mail.items():
         if not accounts:
             out.append({"sender": sender, "links": [], "note": "No mail from this address in the local mail files."})
         for login, newest in accounts.items():
             out.append({"sender": sender, "account": login, **_newest_links(store, list(newest.values()))})
-    return {"senders": out, "note": NOTE}
+    return {"senders": out, "note": f"{NOTE} {not_read(failed)}" if failed else NOTE}
 
 
 def _newest_links(store: Store, messages: list[dict]) -> dict:

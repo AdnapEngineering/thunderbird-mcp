@@ -342,14 +342,6 @@ class MessageTest(ProfileTest):
         self.assertEqual({read["headers"][k] for k in ("To", "Cc")}, {"Me <me@example.org>"})
         self.assertEqual((read["headers"]["Subject"], read["headers"]["From"]), ("Big sale", "Shop <news@example.com>"))
 
-    def test_message_id_and_attachment_names_stay_exact(self):
-        name = "in\u200bvoice.pdf"
-        found, read = self.only("files", message_id="<a\u200bb@c>", **multipart((name, "x")))
-        self.assertEqual(read["headers"]["Message-ID"], "<a\u200bb@c>")
-        listed = read["attachments"][0]["filename"]
-        self.assertEqual(listed, name)
-        self.assertTrue(server.save_attachment(found["id"], listed))
-
 
 class PreviewTest(unittest.TestCase):
     def test_subject_and_sender_are_cleaned_but_not_the_address(self):

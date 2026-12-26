@@ -93,9 +93,13 @@ class MessageIdTest(ProfileTest):
                 "CREATE INDEX msgs_path ON msgs(path, offset); CREATE INDEX msgs_date ON msgs(date_ts);"
             )
             one, two = len(message("one")), len(message("two", minute=2))
-            row = "INSERT INTO msgs VALUES (?,?,'imap.example.org','INBOX',?,?,1,'','',?,?,0)"
-            db.execute(row, (41, str(path), 0, one, "one", "<one@example.com>"))
-            db.execute(row, (42, str(path), size - two, two, "two", "<two@example.com>"))
+            row = (
+                "INSERT INTO msgs VALUES (?,?,'imap.example.org','INBOX',?,?,?,'Shop <news@example.com>',"
+                "'me@example.org',?,?,0)"
+            )
+            ten = 1796637600  # 2026-12-07 10:00 UTC
+            db.execute(row, (41, str(path), 0, one, ten, "one", "<one@example.com>"))
+            db.execute(row, (42, str(path), size - two, two, ten + 120, "two", "<two@example.com>"))
             db.execute("INSERT INTO files VALUES (?,?,?,?)", (str(path), size, mtime, size - two))
         db.close()
         self.assertEqual(self.ids(), {"one": 41, "lost": 43, "two": 42})

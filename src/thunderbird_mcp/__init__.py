@@ -8,8 +8,8 @@ import sys
 from mcp.server.mcpserver import MCPServer
 
 from . import bridge, downloads, live, threads, unsubscribe
-from .store import Store, attachments, list_folders
-from .text import body_text, clean
+from .store import Store, attachments, filename as name_of, header, list_folders, not_read
+from .text import body_text, short
 
 mcp = MCPServer(
     "thunderbird",
@@ -100,7 +100,7 @@ def search_messages(
         body=body,
         limit=max(1, min(limit, 200)),
     )
-    if picked is not None and note:  # Thunderbird found more than it could pass on
+    if picked is not None and note:  # Thunderbird found messages that this search couldn't look at
         found["truncated"] = True
     notes = [note, found.get("note"), None if from_files else live.add_state(s, found["messages"])]
     if any(notes):
@@ -120,10 +120,10 @@ def get_message(id: int, max_chars: int = 20000, body_offset: int = 0) -> dict:
     text = body_text(msg, sys.maxsize).strip()
     start = max(0, body_offset)
     end = start + max(0, max_chars)
-    hdr = {k: str(msg.get(k, "")) for k in ("From", "To", "Cc", "Reply-To", "Date", "Subject", "Message-ID")}
+    hdr = {k: header(msg, k) for k in ("From", "To", "Cc", "Reply-To", "Date", "Subject", "Message-ID")}
     return {
         **meta,
-        "headers": {k: v if k == "Message-ID" else clean(v) for k, v in hdr.items() if v},
+        "headers": {k: short(v, 2000) for k, v in hdr.items() if v},
         "body": _untrusted(text[start:end]),
         **({"body_truncated": True, "next_body_offset": end} if end < len(text) else {}),
         "attachments": attachments(msg),
@@ -163,7 +163,7 @@ def save_attachment(id: int, filename: str, position: int | None = None) -> str:
     """
     msg, _ = store().message(id)
     parts = list(enumerate(msg.iter_attachments(), 1))
-    found = [p for n, p in parts if (p.get_filename() or "(unnamed)") == filename and position in (None, n)]
+    found = [p for n, p in parts if filename in (name_of(p), short(name_of(p))) and position in (None, n)]
     if not found:
         at = f" at position {position}" if position is not None else ""
         raise ValueError(f"No attachment named {filename!r}{at} in message {id}")
@@ -226,10 +226,13 @@ def main() -> None:
         s = Store()
         print(f"Indexing {s.profile} ...", flush=True)
         targets = s.resolve(None, None)
+        failed = []
         for t in targets:
             print(f"  {t[0].key}/{t[1]}", flush=True)
-            s.refresh([t])
+            failed += s.refresh([t])
         n = s.db.execute("SELECT COUNT(*) FROM msgs").fetchone()[0]
         print(f"Done: {n} messages indexed")
+        if failed:
+            print(not_read(failed), file=sys.stderr)
         return
     mcp.run()

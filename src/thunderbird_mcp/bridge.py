@@ -9,7 +9,7 @@ import time
 from collections import Counter
 
 from .host import REPLY_TIMEOUT, socket_path
-from .text import clean
+from .text import short
 
 PREVIEW_TTL = 15 * 60
 MAX_MESSAGES = 500
@@ -37,9 +37,12 @@ def call(cmd: str, *, timeout: float = REPLY_TIMEOUT + 10, **args):
             raise BridgeError(f"Thunderbird did not answer within {timeout} seconds") from e
         except OSError:
             line = b""
-    if not line:
-        raise BridgeError("Thunderbird closed the connection before answering; check the mailbox before retrying")
-    reply = json.loads(line)
+    try:
+        reply = json.loads(line)
+    except ValueError as e:  # nothing, or only part of an answer
+        raise BridgeError(
+            "Thunderbird closed the connection before answering; check the mailbox before retrying"
+        ) from e
     if not reply.get("ok"):
         raise BridgeError(reply.get("error") or "unknown add-on error")
     return reply["result"]
@@ -52,7 +55,7 @@ def preview(senders: list[str], account=None, since=None, before=None) -> dict:
         raise ValueError(f"senders must be full email addresses like news@example.com (got {bad or senders})")
     found = call("find", senders=senders, account=account, since=since, before=before, limit=MAX_MESSAGES)
     # Only what is shown is cleaned. The add-on checks the message id and address again, so those stay exact.
-    messages = [{**m, "from": clean(m["from"]), "subject": clean(m["subject"])} for m in found["messages"]]
+    messages = [{**m, "from": short(m["from"]), "subject": short(m["subject"])} for m in found["messages"]]
     out = {
         "count": len(messages),
         "by_sender": dict(Counter(f"{m['address']} in {m['account']}" for m in messages)),
