@@ -109,3 +109,7 @@ uv run python -m unittest discover tests   # needs Node
 ```
 
 Tests use a made-up profile and never touch your mail. If you change the index (`~/.cache/thunderbird-mcp/index.sqlite`), add columns but don't rename or remove any, because other scripts read its `msgs` table.
+
+## License
+
+[MIT](LICENSE)
